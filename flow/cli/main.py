@@ -75,13 +75,16 @@ def run(coro):
     return asyncio.run(coro)
 
 
+_DEFAULT_CDP_URL = "http://127.0.0.1:9222"
+
+
 async def _make_client(
     project_id: Optional[str] = None,
     workflow_id: Optional[str] = None,
     headless: bool = True,
     cdp: bool = False,
 ) -> FlowClient:
-    cdp_url = "http://127.0.0.1:9222" if cdp else None
+    cdp_url = _DEFAULT_CDP_URL if cdp else None
     cfg = load_config()
     pid = project_id or get_active_project()[0] or ""
     if _VERBOSE:
@@ -194,7 +197,7 @@ def projects(project: Optional[str], cdp: bool):
 
         live = []
         try:
-            bm = BrowserManager(headless=True)
+            bm = BrowserManager.from_cdp(_DEFAULT_CDP_URL) if cdp else BrowserManager(headless=True)
             await bm.start()
             try:
                 live = await FlowRPC(bm).list_projects()
