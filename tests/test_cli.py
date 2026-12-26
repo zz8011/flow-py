@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from click.testing import CliRunner
@@ -175,3 +176,70 @@ def test_cli_offline_config_use_and_status_no_project(runner: CliRunner, isolate
     assert cfg_res.exit_code == 0
     assert "proj-offline-123" in cfg_res.output
     assert "https://flow.google.com/project/proj-offline-123" in cfg_res.output
+
+
+# ── CDP propagation tests ───────────────────────────────────────────────────
+
+
+def _make_fake_playwright():
+    cdp_browser = SimpleNamespace(contexts=[SimpleNamespace(pages=[])], close=AsyncMock())
+    ctx = SimpleNamespace(
+        pages=[],
+        add_init_script=AsyncMock(),
+        close=AsyncMock(),
+    )
+    chromium = SimpleNamespace(
+        connect_over_cdp=AsyncMock(return_value=cdp_browser),
+        launch_persistent_context=AsyncMock(return_value=ctx),
+    )
+    pw = SimpleNamespace(chromium=chromium, stop=AsyncMock())
+    pw_cm = SimpleNamespace(start=AsyncMock(return_value=pw))
+    return pw_cm, chromium, cdp_browser, ctx
+
+
+def test_projects_cdp_connects_over_cdp_without_launching_browser(
+    runner: CliRunner, isolated_storage: Path
+):
+    """`flow projects --cdp` must connect via CDP and never call launch_persistent_context."""
+    profile_dir = isolated_storage / "browser-profile"
+    pw_cm, chromium, cdp_browser, _ = _make_fake_playwright()
+
+    with patch("flow._browser.ensure_dirs"), \
+         patch("flow._browser.PROFILE_DIR", profile_dir), \
+         patch("flow._browser.async_playwright", return_value=pw_cm), \
+         patch("flow._rpc.FlowRPC.list_projects", new=AsyncMock(
+             return_value=[{"id": "proj-cdp-1", "name": "CDP Project"}]
+         )):
+        res = runner.invoke(cli, ["projects", "--cdp"])
+
+    assert res.exit_code == 0, res.output
+    assert "live project fetch failed" not in res.output
+    assert "proj-cdp-1" in res.output
+    assert "CDP Project" in res.output
+    chromium.connect_over_cdp.assert_awaited_once_with("http://127.0.0.1:9222")
+    chromium.launch_persistent_context.assert_not_called()
+    cdp_browser.close.assert_awaited_once()
+
+
+def test_projects_without_cdp_uses_persistent_context(
+    runner: CliRunner, isolated_storage: Path
+):
+    """`flow projects` without `--cdp` keeps launching the persistent profile."""
+    profile_dir = isolated_storage / "browser-profile"
+    pw_cm, chromium, _, ctx = _make_fake_playwright()
+
+    with patch("flow._browser.ensure_dirs"), \
+         patch("flow._browser.PROFILE_DIR", profile_dir), \
+         patch("flow._browser.async_playwright", return_value=pw_cm), \
+         patch("flow._rpc.FlowRPC.list_projects", new=AsyncMock(
+             return_value=[{"id": "proj-local-1", "name": "Local Project"}]
+         )):
+        res = runner.invoke(cli, ["projects"])
+
+    assert res.exit_code == 0, res.output
+    assert "live project fetch failed" not in res.output
+    assert "proj-local-1" in res.output
+    assert "Local Project" in res.output
+    chromium.connect_over_cdp.assert_not_called()
+    chromium.launch_persistent_context.assert_awaited_once()
+    ctx.close.assert_awaited_once()
