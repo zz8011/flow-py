@@ -305,6 +305,7 @@ class FlowClient:
         reference_images: Optional[list[str]] = None,
         workflow_id: Optional[str] = None,
         timeout_s: int = 120,
+        max_video_credits: Optional[int] = None,
     ) -> list[VideoJob]:
         """
         Generate video(s) via the flow.google.com creation agent (T2V / I2V / R2V).
@@ -321,7 +322,8 @@ class FlowClient:
 
         cfg = await rpc.get_model_config()
         breaker = getattr(self, "credit_breaker", CreditCircuitBreaker())
-        verify = _make_cost_verifier(cfg, max_video_credits=breaker.max_video_credits)
+        cap = breaker.max_video_credits if max_video_credits is None else max_video_credits
+        verify = _make_cost_verifier(cfg, max_video_credits=cap)
 
         aspect_label = _ASPECT_CN.get((aspect or "landscape").lower(), "16:9 横屏")
         model_display = _VIDEO_MODEL_ALIASES.get(
@@ -500,6 +502,7 @@ class FlowClient:
         use_source_duration: bool = True,
         expected_duration_s: Optional[int] = None,
         timeout_s: int = 120,
+        max_video_credits: Optional[int] = None,
     ) -> VideoJob:
         """Attach *media_id* in a fresh agent session, verify card price, and wait."""
         rpc = self._api._rpc_client()
@@ -529,11 +532,12 @@ class FlowClient:
             }
             dur_hint = wf_durs or target.get("duration_s")
         breaker = getattr(self, "credit_breaker", CreditCircuitBreaker())
+        cap = breaker.max_video_credits if max_video_credits is None else max_video_credits
         verify = _make_cost_verifier(
             cfg,
             expected_duration_s=dur_hint,
             default_family="Omni 1.2 Flash",
-            max_video_credits=breaker.max_video_credits,
+            max_video_credits=cap,
         )
 
         before = {m["media_id"] for m in pm["medias"]}
@@ -569,6 +573,7 @@ class FlowClient:
         prompt: str = "",
         *,
         timeout_s: int = 120,
+        max_video_credits: Optional[int] = None,
     ) -> VideoJob:
         """
         Extend a video via the flow.google.com creation agent.
@@ -587,6 +592,7 @@ class FlowClient:
         job = await self._run_video_edit_turn(
             media_id, text, use_source_duration=False,
             expected_duration_s=ext_dur, timeout_s=timeout_s,
+            max_video_credits=max_video_credits,
         )
         log.info("Agent extend complete → %s", job.media_name[:16])
         return job
@@ -634,6 +640,7 @@ class FlowClient:
         workflow_id: Optional[str] = None,
         *,
         timeout_s: int = 120,
+        max_video_credits: Optional[int] = None,
     ) -> VideoJob:
         """Apply a camera motion to a video via the creation agent (Omni 1.2 Flash)."""
         motion_label = CAMERA_MOTIONS.get(motion.lower())
@@ -644,7 +651,8 @@ class FlowClient:
         desc = _CAMERA_MOTION_CN.get(motion_label, motion_label)
         text = f"使用 Omni 1.2 Flash 模型给这个视频重新运镜：{desc}，画面主体内容保持不变，分辨率 360p。"
         job = await self._run_video_edit_turn(
-            media_id, text, use_source_duration=True, timeout_s=timeout_s
+            media_id, text, use_source_duration=True, timeout_s=timeout_s,
+            max_video_credits=max_video_credits,
         )
         log.info("Agent camera motion '%s' complete → %s", motion, job.media_name[:16])
         return job
@@ -656,6 +664,7 @@ class FlowClient:
         workflow_id: Optional[str] = None,
         *,
         timeout_s: int = 120,
+        max_video_credits: Optional[int] = None,
     ) -> VideoJob:
         """Apply a camera position change to a video via the creation agent."""
         pos_label = CAMERA_POSITIONS.get(position.lower())
@@ -666,7 +675,8 @@ class FlowClient:
         desc = _CAMERA_POS_CN.get(pos_label, pos_label)
         text = f"使用 Omni 1.2 Flash 模型调整这个视频的机位：把摄像机位置调整为{desc}，画面主体内容保持不变，分辨率 360p。"
         job = await self._run_video_edit_turn(
-            media_id, text, use_source_duration=True, timeout_s=timeout_s
+            media_id, text, use_source_duration=True, timeout_s=timeout_s,
+            max_video_credits=max_video_credits,
         )
         log.info("Agent camera position '%s' complete → %s", position, job.media_name[:16])
         return job
@@ -678,6 +688,7 @@ class FlowClient:
         workflow_id: Optional[str] = None,
         *,
         timeout_s: int = 120,
+        max_video_credits: Optional[int] = None,
     ) -> VideoJob:
         """Insert an object into a video using a text prompt via the creation agent."""
         body = (prompt or "").strip().rstrip("。.")
@@ -685,7 +696,8 @@ class FlowClient:
             raise InvalidArgumentError("insert_object requires a non-empty prompt")
         text = f"使用 Omni 1.2 Flash 模型对这个视频进行编辑，在画面中加入：{body}，其余内容保持不变，分辨率 360p。"
         job = await self._run_video_edit_turn(
-            media_id, text, use_source_duration=True, timeout_s=timeout_s
+            media_id, text, use_source_duration=True, timeout_s=timeout_s,
+            max_video_credits=max_video_credits,
         )
         log.info("Agent insert complete → %s", job.media_name[:16])
         return job
@@ -700,6 +712,7 @@ class FlowClient:
         brush_size: int = 40,
         prompt: str = "",
         timeout_s: int = 120,
+        max_video_credits: Optional[int] = None,
     ) -> VideoJob:
         """
         Remove an object from a video via the creation agent (Omni 1.2 Flash).
@@ -721,7 +734,8 @@ class FlowClient:
             f"将{target_desc}移除并自然补全背景，其余画面内容保持不变，分辨率 360p。"
         )
         job = await self._run_video_edit_turn(
-            media_id, text, use_source_duration=True, timeout_s=timeout_s
+            media_id, text, use_source_duration=True, timeout_s=timeout_s,
+            max_video_credits=max_video_credits,
         )
         log.info("Agent remove complete → %s", job.media_name[:16])
         return job

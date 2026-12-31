@@ -26,6 +26,7 @@ from flow import (
     ensure_1080p_or_lanczos_fallback,
     get_menu_action_labels,
     match_menu_item_text,
+    parse_credit_cost,
     select_menu_item,
     upscale_1080p_lanczos_fallback,
     verify_full_video_mp4,
@@ -110,6 +111,35 @@ def test_credit_breaker_invalid_operation_and_config():
             CreditCircuitBreaker(max_upscale_1080p_credits=bad_cap)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(
+    "text,expected_cost,video_ok,upscale_ok",
+    [
+        ("1,000 credits", 1000, False, False),
+        ("1080p Upscaled (1,000 credits)", 1000, False, False),
+        ("100.0 credits", 100, False, False),
+        ("0.5 credits", 1, True, False),
+        ("1,005 credits will be charged", 1005, False, False),
+        ("15.5 credits", 16, False, False),
+        ("0 credits", 0, True, True),
+        ("Free", None, False, True),
+    ],
+)
+def test_credit_breaker_thousands_and_decimal_quotes(text, expected_cost, video_ok, upscale_ok):
+    """P1-1: Thousands separators and decimals must never truncate or bypass credit caps."""
+    assert parse_credit_cost(text) == expected_cost
+    breaker = CreditCircuitBreaker()
+    if video_ok:
+        assert breaker.check_video(text) == expected_cost
+    else:
+        with pytest.raises(CreditLimitExceededError):
+            breaker.check_video(text)
+    if upscale_ok:
+        assert breaker.check_upscale_1080p(text) == (expected_cost or 0)
+    else:
+        with pytest.raises(CreditLimitExceededError):
+            breaker.check_upscale_1080p(text)
+
+
 # ── 2. MP4 Header Verification + Local Lanczos 1080p Fallback ───────────────
 
 def test_verify_full_video_mp4_catches_bad_header_empty_and_truncated(tmp_path: Path):
@@ -177,6 +207,61 @@ def test_lanczos_1080p_fallback_on_004s_bad_header(tmp_path: Path):
     # Corrupt source fails closed
     with pytest.raises(DownloadError):
         upscale_1080p_lanczos_fallback(bad_1080p, tmp_path / "nope.mp4")
+
+
+def test_ensure_1080p_or_lanczos_fallback_triggers_on_low_res_candidate(tmp_path: Path):
+    """P1-2: Valid 1.0s 320x180 candidate must fail 1080p width/height check and trigger Lanczos."""
+    low_res = _make_mp4(tmp_path / "low_res_320x180.mp4", duration_s=1.0, width=320, height=180, fps=25)
+    out_1080p = tmp_path / "upscaled_1080p.mp4"
+
+    out_path, used_fallback = ensure_1080p_or_lanczos_fallback(low_res, low_res, out_1080p)
+    assert used_fallback is True
+    assert out_path == out_1080p
+    verified = verify_full_video_mp4(out_1080p, min_width=1920, min_height=1080)
+    assert verified.valid
+    assert verified.width == 1920 and verified.height == 1080
+
+
+def test_verify_full_video_mp4_reads_only_32_bytes_and_handles_oserror(tmp_path: Path, monkeypatch):
+    """P1-3: Header check must read only 32 bytes and fail-closed on OSError/PermissionError."""
+    clip = _make_mp4(tmp_path / "clip.mp4", duration_s=1.0, width=160, height=90, fps=25)
+    read_sizes: list[int] = []
+    real_open = Path.open
+
+    def _forbid_read_bytes(self):
+        raise AssertionError("verify_full_video_mp4 must not call Path.read_bytes()")
+
+    def _spy_open(self, mode="r", *args, **kwargs):
+        fh = real_open(self, mode, *args, **kwargs)
+        if "b" in mode and self == clip:
+            real_read = fh.read
+
+            class _LimitedReader:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    fh.close()
+
+                def read(self, size=-1):
+                    read_sizes.append(size)
+                    return real_read(size)
+
+            return _LimitedReader()
+        return fh
+
+    monkeypatch.setattr(Path, "read_bytes", _forbid_read_bytes)
+    monkeypatch.setattr(Path, "open", _spy_open)
+    assert verify_full_video_mp4(clip).valid
+    assert read_sizes == [32]
+
+    def _deny_open(self, *args, **kwargs):
+        raise PermissionError("permission denied")
+
+    monkeypatch.setattr(Path, "open", _deny_open)
+    res = verify_full_video_mp4(clip)
+    assert not res.valid
+    assert "file read error" in res.reason
 
 
 # ── 3. 16s Seamless Extend Tail-Frame Dedup (trim=start_frame=1) ────────────
@@ -268,7 +353,8 @@ def test_more_vert_bilingual_selector_and_matcher():
 
 def test_cli_guardrails_commands_and_options(tmp_path: Path):
     runner = CliRunner()
-    assert "--max-video-credits" in runner.invoke(cli, ["video", "--help"]).output
+    for subcmd in ("video", "extend", "extend-loop", "camera", "camera-pos", "insert", "remove", "batch-videos", "frames"):
+        assert "--max-video-credits" in runner.invoke(cli, [subcmd, "--help"]).output, subcmd
     up_help = runner.invoke(cli, ["upscale", "--help"]).output
     assert "--max-upscale-1080p-credits" in up_help
     assert "--fallback-source" in up_help

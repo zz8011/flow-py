@@ -628,8 +628,10 @@ def image(prompt, project, model, aspect, count, reference_images, output, headl
 @click.option("--wait/--no-wait", default=True)
 @click.option("--output",   "-o", default=None, help="Save output video here")
 @click.option("--headless/--headed", default=True)
+@click.option("--max-video-credits", default=DEFAULT_MAX_VIDEO_CREDITS, type=click.IntRange(min=0),
+              show_default=True, help="Credit circuit breaker cap for video generation/editing")
 @click.option("--cdp", is_flag=True)
-def extend(media_id, workflow, prompt, project, wait, output, headless, cdp):
+def extend(media_id, workflow, prompt, project, wait, output, headless, max_video_credits, cdp):
     """Extend a video (make it longer).
 
     Example:\n
@@ -637,7 +639,9 @@ def extend(media_id, workflow, prompt, project, wait, output, headless, cdp):
         flow extend abc123 -w wf456 --output extended.mp4
     """
     async def _go():
-        client = await _make_client(project, workflow, headless=headless, cdp=cdp)
+        client = await _make_client(
+            project, workflow, headless=headless, cdp=cdp, max_video_credits=max_video_credits
+        )
         try:
             click.echo(f"⏩ Extending video: {media_id[:16]}...")
             job = await client.extend_video(media_id, workflow, prompt)
@@ -667,8 +671,10 @@ def extend(media_id, workflow, prompt, project, wait, output, headless, cdp):
 @click.option("--output",     "-o", default="./flow_extensions", show_default=True)
 @click.option("--project",    default=None)
 @click.option("--headless/--headed", default=True)
+@click.option("--max-video-credits", default=DEFAULT_MAX_VIDEO_CREDITS, type=click.IntRange(min=0),
+              show_default=True, help="Credit circuit breaker cap for video generation/editing")
 @click.option("--cdp", is_flag=True)
-def extend_loop(media_id, workflow, iterations, prompt, output, project, headless, cdp):
+def extend_loop(media_id, workflow, iterations, prompt, output, project, headless, max_video_credits, cdp):
     """Extend a video N times in sequence — create arbitrarily long videos!
 
     Each extension builds on the previous result.
@@ -679,7 +685,9 @@ def extend_loop(media_id, workflow, iterations, prompt, output, project, headles
         flow extend-loop abc123 -w wf456 -n 5 -p "calm steady push forward" -o ./out
     """
     async def _go():
-        client = await _make_client(project, workflow, headless=headless, cdp=cdp)
+        client = await _make_client(
+            project, workflow, headless=headless, cdp=cdp, max_video_credits=max_video_credits
+        )
         try:
             click.echo(f"🔄 Extend loop: {media_id[:16]} × {iterations}")
             start = time.time()
@@ -709,8 +717,10 @@ def extend_loop(media_id, workflow, iterations, prompt, output, project, headles
 @click.option("--wait/--no-wait", default=True)
 @click.option("--output",   "-o", default=None)
 @click.option("--headless/--headed", default=True)
+@click.option("--max-video-credits", default=DEFAULT_MAX_VIDEO_CREDITS, type=click.IntRange(min=0),
+              show_default=True, help="Credit circuit breaker cap for video generation/editing")
 @click.option("--cdp", is_flag=True)
-def camera(media_id, workflow, motion, project, wait, output, headless, cdp):
+def camera(media_id, workflow, motion, project, wait, output, headless, max_video_credits, cdp):
     """Apply camera motion to a video.
 
     Motion options:\n
@@ -722,7 +732,9 @@ def camera(media_id, workflow, motion, project, wait, output, headless, cdp):
         flow camera abc123 -w wf456 --motion dolly_in
     """
     async def _go():
-        client = await _make_client(project, workflow, headless=headless, cdp=cdp)
+        client = await _make_client(
+            project, workflow, headless=headless, cdp=cdp, max_video_credits=max_video_credits
+        )
         try:
             click.echo(f"🎥 Camera motion '{motion}' on {media_id[:16]}...")
             job = await client.camera_motion(media_id, motion, workflow)
@@ -754,8 +766,10 @@ def camera(media_id, workflow, motion, project, wait, output, headless, cdp):
 @click.option("--wait/--no-wait", default=True)
 @click.option("--output",    "-o", default=None)
 @click.option("--headless/--headed", default=True)
+@click.option("--max-video-credits", default=DEFAULT_MAX_VIDEO_CREDITS, type=click.IntRange(min=0),
+              show_default=True, help="Credit circuit breaker cap for video generation/editing")
 @click.option("--cdp", is_flag=True)
-def camera_pos(media_id, workflow, position, project, wait, output, headless, cdp):
+def camera_pos(media_id, workflow, position, project, wait, output, headless, max_video_credits, cdp):
     """Apply camera position change to a video.
 
     Positions: center, left, right, high, low, closer, further\n
@@ -764,7 +778,9 @@ def camera_pos(media_id, workflow, position, project, wait, output, headless, cd
         flow camera-pos abc123 -w wf456 --position closer
     """
     async def _go():
-        client = await _make_client(project, workflow, headless=headless, cdp=cdp)
+        client = await _make_client(
+            project, workflow, headless=headless, cdp=cdp, max_video_credits=max_video_credits
+        )
         try:
             click.echo(f"📷 Camera position '{position}' on {media_id[:16]}...")
             job = await client.camera_position(media_id, position, workflow)
@@ -793,15 +809,19 @@ def camera_pos(media_id, workflow, position, project, wait, output, headless, cd
 @click.option("--wait/--no-wait", default=True)
 @click.option("--output",   "-o", default=None)
 @click.option("--headless/--headed", default=True)
+@click.option("--max-video-credits", default=DEFAULT_MAX_VIDEO_CREDITS, type=click.IntRange(min=0),
+              show_default=True, help="Credit circuit breaker cap for video generation/editing")
 @click.option("--cdp", is_flag=True)
-def insert(media_id, workflow, text, project, wait, output, headless, cdp):
+def insert(media_id, workflow, text, project, wait, output, headless, max_video_credits, cdp):
     """Insert an object into a video using text description.
 
     Example:\n
         flow insert abc123 -w wf456 -t "a golden lotus flower"
     """
     async def _go():
-        client = await _make_client(project, workflow, headless=headless, cdp=cdp)
+        client = await _make_client(
+            project, workflow, headless=headless, cdp=cdp, max_video_credits=max_video_credits
+        )
         try:
             click.echo(f"➕ Inserting '{text[:40]}' into {media_id[:16]}...")
             job = await client.insert_object(media_id, text, workflow)
@@ -833,15 +853,19 @@ def insert(media_id, workflow, text, project, wait, output, headless, cdp):
 @click.option("--wait/--no-wait", default=True)
 @click.option("--output",   "-o", default=None)
 @click.option("--headless/--headed", default=True)
+@click.option("--max-video-credits", default=DEFAULT_MAX_VIDEO_CREDITS, type=click.IntRange(min=0),
+              show_default=True, help="Credit circuit breaker cap for video generation/editing")
 @click.option("--cdp", is_flag=True)
-def remove(media_id, workflow, x, y, brush, text, project, wait, output, headless, cdp):
+def remove(media_id, workflow, x, y, brush, text, project, wait, output, headless, max_video_credits, cdp):
     """Remove an object from a video via agent editing.
 
     Example:\n
         flow remove abc123 -w wf456 --x 0.7 --y 0.3 --brush 60
     """
     async def _go():
-        client = await _make_client(project, workflow, headless=headless, cdp=cdp)
+        client = await _make_client(
+            project, workflow, headless=headless, cdp=cdp, max_video_credits=max_video_credits
+        )
         try:
             click.echo(f"✂️  Removing object at ({x:.1f},{y:.1f}) from {media_id[:16]}...")
             job = await client.remove_object(
@@ -980,8 +1004,10 @@ def batch_images(prompts_file, output, count, aspect, project, headless, cdp):
 @click.option("--concurrency", "-c", default=1, show_default=True, help="Parallel jobs")
 @click.option("--project",     default=None)
 @click.option("--headless/--headed", default=True)
+@click.option("--max-video-credits", default=DEFAULT_MAX_VIDEO_CREDITS, type=click.IntRange(min=0),
+              show_default=True, help="Credit circuit breaker cap for video generation/editing")
 @click.option("--cdp", is_flag=True)
-def batch_videos(prompts_file, output, aspect, model, concurrency, project, headless, cdp):
+def batch_videos(prompts_file, output, aspect, model, concurrency, project, headless, max_video_credits, cdp):
     """Generate videos for each prompt in a file (one per line).
 
     Note: concurrency>1 requires multiple browser windows (more RAM).
@@ -999,7 +1025,9 @@ def batch_videos(prompts_file, output, aspect, model, concurrency, project, head
         out.mkdir(parents=True, exist_ok=True)
 
         async def _one(i, prompt):
-            c = await _make_client(project, headless=headless, cdp=cdp)
+            c = await _make_client(
+                project, headless=headless, cdp=cdp, max_video_credits=max_video_credits
+            )
             try:
                 click.echo(f"  [{i+1}] {prompt[:50]}")
                 jobs = await c.generate_video(prompt, model=model, aspect=aspect)
@@ -1034,8 +1062,10 @@ def batch_videos(prompts_file, output, aspect, model, concurrency, project, head
 @click.option("--output",   "-o", default="./flow_output", show_default=True)
 @click.option("--wait/--no-wait", default=True)
 @click.option("--headless/--headed", default=True)
+@click.option("--max-video-credits", default=DEFAULT_MAX_VIDEO_CREDITS, type=click.IntRange(min=0),
+              show_default=True, help="Credit circuit breaker cap for video generation/editing")
 @click.option("--cdp", is_flag=True)
-def frames(image_path, prompt, project, aspect, output, wait, headless, cdp):
+def frames(image_path, prompt, project, aspect, output, wait, headless, max_video_credits, cdp):
     """Animate a static image into video (Image-to-Video / Frames mode).
 
     Examples:\n
@@ -1043,7 +1073,9 @@ def frames(image_path, prompt, project, aspect, output, wait, headless, cdp):
         flow frames slide.png --aspect landscape -o ./animated
     """
     async def _go():
-        client = await _make_client(project, headless=headless, cdp=cdp)
+        client = await _make_client(
+            project, headless=headless, cdp=cdp, max_video_credits=max_video_credits
+        )
         try:
             click.echo(f"🎞 Animating {image_path} → video [{aspect}]")
             jobs = await client.generate_video(

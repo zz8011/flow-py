@@ -253,3 +253,68 @@ def test_projects_without_cdp_uses_persistent_context(
     chromium.connect_over_cdp.assert_not_called()
     chromium.launch_persistent_context.assert_awaited_once()
     ctx.close.assert_awaited_once()
+
+
+def test_p1_4_cost_verifier_default_15cr_blocks_30cr_and_override_allows():
+    """P1-4: Default 15cr blocks 30cr Omni edit fail-closed; max_video_credits=30 allows it."""
+    from flow._client import _make_cost_verifier
+
+    cfg = {
+        "videoModels": [
+            {"displayName": "Omni 1.2 Flash", "durationS": 3, "creditCost": 3},
+            {"displayName": "Omni 1.2 Flash", "durationS": 10, "creditCost": 30},
+        ]
+    }
+    card_30 = {"cost": 30, "duration_s": 10, "raw": "Omni 1.2 Flash 10s 30 credits"}
+    card_3 = {"cost": 3, "duration_s": 3, "raw": "Omni 1.2 Flash 3s 3 credits"}
+
+    default_verifier = _make_cost_verifier(cfg, default_family="Omni 1.2 Flash")
+    assert default_verifier(card_3) is True
+    assert default_verifier(card_30) is False
+
+    override_verifier = _make_cost_verifier(cfg, default_family="Omni 1.2 Flash", max_video_credits=30)
+    assert override_verifier(card_30) is True
+
+
+@pytest.mark.parametrize(
+    "args_builder,client_method",
+    [
+        (lambda _tp: ["camera", "m1", "--motion", "dolly_in", "--no-wait"], "camera_motion"),
+        (lambda _tp: ["camera-pos", "m1", "--position", "closer", "--no-wait"], "camera_position"),
+        (lambda _tp: ["insert", "m1", "-t", "lotus", "--no-wait"], "insert_object"),
+        (lambda _tp: ["remove", "m1", "-t", "logo", "--no-wait"], "remove_object"),
+        (lambda tp: ["batch-videos", str(tp / "prompts.txt")], "generate_video"),
+        (lambda tp: ["frames", str(tp / "frame.png"), "--no-wait"], "generate_video"),
+    ],
+)
+def test_p1_4_edit_cli_forwards_max_video_credits(
+    runner: CliRunner, tmp_path: Path, args_builder, client_method
+):
+    """P1-4: Edit/video CLI commands default to 15cr and forward --max-video-credits 30."""
+    (tmp_path / "prompts.txt").write_text("lotus blooming\n", encoding="utf-8")
+    (tmp_path / "frame.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    fake_job = SimpleNamespace(media_name="media_new_123", status="COMPLETE", fife_url="")
+    captured_caps: list[int] = []
+
+    async def _fake_make_client(*_args, **kwargs):
+        captured_caps.append(kwargs.get("max_video_credits", flow.DEFAULT_MAX_VIDEO_CREDITS))
+        return SimpleNamespace(
+            camera_motion=AsyncMock(return_value=fake_job),
+            camera_position=AsyncMock(return_value=fake_job),
+            insert_object=AsyncMock(return_value=fake_job),
+            remove_object=AsyncMock(return_value=fake_job),
+            generate_video=AsyncMock(return_value=[fake_job]),
+            wait_for_video=AsyncMock(return_value=fake_job),
+            close=AsyncMock(),
+        )
+
+    base_args = args_builder(tmp_path)
+    with patch("flow.cli.main._make_client", side_effect=_fake_make_client):
+        res_default = runner.invoke(cli, base_args)
+        assert res_default.exit_code == 0, res_default.output
+
+        res_override = runner.invoke(cli, [*base_args, "--max-video-credits", "30"])
+        assert res_override.exit_code == 0, res_override.output
+
+    assert captured_caps == [15, 30]

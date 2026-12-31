@@ -22,17 +22,24 @@ DEFAULT_MAX_VIDEO_CREDITS = 15
 DEFAULT_MAX_UPSCALE_1080P_CREDITS = 0
 
 
+_NUM_RE = r"\d[\d,]*(?:\.\d+)?"
+
+
+def _parse_num_ceil(raw: str) -> int:
+    return math.ceil(float(raw.replace(",", "")))
+
+
 def parse_credit_cost(text: str) -> Optional[int]:
     """Extract the quoted credit cost (points to be charged) from CN/EN UI text."""
     if not text:
         return None
-    if m := re.search(r"消耗\s*(\d+)\s*个?点数", text):
-        return int(m.group(1))
-    cleaned = re.sub(r"\bbalance\b\s*:?\s*\d[\d,]*\s*credits?\b", " ", text, flags=re.I)
-    m = re.search(r"\b(\d+)\s*credits?\s+will\s+be\s+charged\b", cleaned, re.I) or re.search(
-        r"\b(?:use|uses|using|spend|spends|spending|cost|costs|costing|for|requires?)\s*:?\s+(\d+)\s*credits?\b", cleaned, re.I
-    ) or re.search(r"\b(\d+)\s*credits?\b", cleaned, re.I)
-    return int(m.group(1)) if m else None
+    if m := re.search(rf"消耗\s*({_NUM_RE})\s*个?点数", text):
+        return _parse_num_ceil(m.group(1))
+    cleaned = re.sub(rf"\bbalance\b\s*:?\s*{_NUM_RE}\s*credits?\b", " ", text, flags=re.I)
+    m = re.search(rf"\b({_NUM_RE})\s*credits?\s+will\s+be\s+charged\b", cleaned, re.I) or re.search(
+        rf"\b(?:use|uses|using|spend|spends|spending|cost|costs|costing|for|requires?)\s*:?\s+({_NUM_RE})\s*credits?\b", cleaned, re.I
+    ) or re.search(rf"\b({_NUM_RE})\s*credits?\b", cleaned, re.I)
+    return _parse_num_ceil(m.group(1)) if m else None
 
 
 def has_nonzero_credit_quote(text: str) -> bool:
@@ -72,7 +79,7 @@ def check_credit_quote(
             raise CreditLimitExceededError(f"Negative {operation} quote {cost}", quoted_credits=cost, max_credits=limit, operation=operation)
     elif isinstance(quoted_credits, str):
         raw = quoted_credits.strip()
-        if not raw or any(ord(c) < 32 and c not in "\t\n\r" for c in raw) or re.search(r"-\s*\d+\s*(?:个?(?:点数|积分)|credits?\b)", raw, re.I):
+        if not raw or any(ord(c) < 32 and c not in "\t\n\r" for c in raw) or re.search(rf"-\s*{_NUM_RE}\s*(?:个?(?:点数|积分)|credits?\b)", raw, re.I):
             raise CreditLimitExceededError(f"Malformed/negative {operation} quote {quoted_credits!r}", max_credits=limit, operation=operation)
         parsed = parse_credit_cost(raw)
         if parsed is not None:
@@ -140,10 +147,17 @@ def verify_full_video_mp4(
     if min_duration_s <= 0 or not math.isfinite(min_duration_s) or timeout_s <= 0 or not math.isfinite(timeout_s):
         raise ValueError(f"min_duration_s/timeout_s must be positive finite ({min_duration_s!r}, {timeout_s!r})")
     target = Path(path)
-    if not target.is_file():
-        return MP4VerificationResult(False, target, reason="file does not exist")
-    if target.stat().st_size == 0 or b"ftyp" not in target.read_bytes()[:32]:
-        return MP4VerificationResult(False, target, reason="empty or missing MP4 ftyp box header")
+    try:
+        if not target.is_file():
+            return MP4VerificationResult(False, target, reason="file does not exist")
+        if target.stat().st_size == 0:
+            return MP4VerificationResult(False, target, reason="empty MP4 file")
+        with target.open("rb") as fh:
+            header = fh.read(32)
+    except OSError as exc:
+        return MP4VerificationResult(False, target, reason=f"file read error: {exc}")
+    if b"ftyp" not in header:
+        return MP4VerificationResult(False, target, reason="missing MP4 ftyp box header")
     try:
         proc = subprocess.run([ffprobe_bin, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(target)], capture_output=True, text=True, timeout=timeout_s, check=False)
         if proc.returncode != 0:
@@ -205,7 +219,10 @@ def ensure_1080p_or_lanczos_fallback(
     ffmpeg_bin: str = "ffmpeg", ffprobe_bin: str = "ffprobe", timeout_s: float = 300.0,
 ) -> tuple[Path, bool]:
     """Return `(path, used_fallback)`; falls back to Lanczos 1080p if candidate is corrupt."""
-    check = verify_full_video_mp4(candidate_1080p_mp4, min_duration_s=min_duration_s, ffprobe_bin=ffprobe_bin)
+    check = verify_full_video_mp4(
+        candidate_1080p_mp4, min_duration_s=min_duration_s,
+        min_width=width, min_height=height, ffprobe_bin=ffprobe_bin,
+    )
     if check.valid:
         return check.path, False
     log.warning("1080p MP4 invalid (%s); falling back to local Lanczos 1080p", check.reason)
