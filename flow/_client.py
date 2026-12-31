@@ -24,18 +24,21 @@ from typing import Optional
 from ._api import FlowAPI, VideoJob, VideoStatus, GeneratedImage, Credits, Workflow
 from ._browser import BrowserManager
 from ._exceptions import (
-    GenerationError, InvalidArgumentError, NotFoundError,
+    CreditLimitExceededError, GenerationError, InvalidArgumentError, NotFoundError,
 )
 from ._flow_ui import (
     AgentUI,
     DOWNLOAD_MEDIA_ARIA_LABELS,
     UPSCALE_LABELS,
     build_aria_selector,
-    has_nonzero_credit_quote,
     parse_credit_cost,
     parse_duration_s,
 )
 from ._storage import get_active_project
+from .guardrails import (
+    CreditCircuitBreaker, DEFAULT_MAX_UPSCALE_1080P_CREDITS, DEFAULT_MAX_VIDEO_CREDITS,
+    build_more_vert_trigger_selector, match_menu_item_text,
+)
 
 log = logging.getLogger(__name__)
 
@@ -133,12 +136,13 @@ def _make_cost_verifier(
     *,
     expected_duration_s: Optional[int | set[int]] = None,
     default_family: Optional[str] = None,
+    max_video_credits: int = DEFAULT_MAX_VIDEO_CREDITS,
 ):
     """Build a strict confirmation-card price verifier against HTrJv config."""
     def verify(parsed: dict) -> bool:
         cost = parsed.get("cost")
         card_dur = parsed.get("duration_s")
-        if cost is None or cost <= 0:
+        if cost is None or cost <= 0 or cost > max_video_credits:
             return False
         raw = parsed.get("raw", "")
         models = cfg.get("videoModels", [])
@@ -177,13 +181,17 @@ def verify_upscale_menu_cost(
     *,
     is_4k: bool,
     official_4k_cost: Optional[int] = None,
+    max_upscale_1080p_credits: int = DEFAULT_MAX_UPSCALE_1080P_CREDITS,
 ) -> None:
     """Verify upscale download menu item cost before clicking (fail-closed)."""
     if not is_4k:
-        if has_nonzero_credit_quote(item_text):
-            raise GenerationError(
-                f"1080p upscale unexpectedly quotes a credit cost: {item_text!r} — aborting"
-            )
+        try:
+            CreditCircuitBreaker(max_upscale_1080p_credits=max_upscale_1080p_credits).check_upscale_1080p(item_text)
+        except CreditLimitExceededError as exc:
+            raise CreditLimitExceededError(
+                f"1080p upscale unexpectedly quotes a credit cost: {item_text!r} ({exc}) — aborting",
+                quoted_credits=exc.quoted_credits, max_credits=exc.max_credits, operation=exc.operation,
+            ) from exc
         return
     quoted = parse_credit_cost(item_text)
     if quoted is None or official_4k_cost is None or quoted != official_4k_cost:
@@ -207,11 +215,14 @@ class FlowClient:
         bm: BrowserManager,
         project_id: str,
         workflow_id: Optional[str] = None,
+        *,
+        credit_breaker: Optional[CreditCircuitBreaker] = None,
     ):
         self._api        = api
         self._bm         = bm
         self.project_id  = project_id
         self.workflow_id = workflow_id
+        self.credit_breaker = credit_breaker or CreditCircuitBreaker()
         self._music      = None
         self._project_url = f"https://flow.google.com/project/{project_id}"
 
@@ -235,6 +246,7 @@ class FlowClient:
         headless: bool = True,
         cdp_url: Optional[str] = None,
         timeout_s: int = 300,
+        credit_breaker: Optional[CreditCircuitBreaker] = None,
     ) -> "FlowClient":
         """
         Create and initialize a FlowClient.
@@ -263,7 +275,7 @@ class FlowClient:
             await page.goto(proj_url, wait_until="domcontentloaded", timeout=20_000)
             await asyncio.sleep(2)
 
-        return cls(api, bm, pid, workflow_id)
+        return cls(api, bm, pid, workflow_id, credit_breaker=credit_breaker)
 
     # ── Context manager ────────────────────────────────────────────────────────
 
@@ -308,7 +320,8 @@ class FlowClient:
         page = await self._bm.page()
 
         cfg = await rpc.get_model_config()
-        verify = _make_cost_verifier(cfg)
+        breaker = getattr(self, "credit_breaker", CreditCircuitBreaker())
+        verify = _make_cost_verifier(cfg, max_video_credits=breaker.max_video_credits)
 
         aspect_label = _ASPECT_CN.get((aspect or "landscape").lower(), "16:9 横屏")
         model_display = _VIDEO_MODEL_ALIASES.get(
@@ -515,10 +528,12 @@ class FlowClient:
                 and m.get("duration_s")
             }
             dur_hint = wf_durs or target.get("duration_s")
+        breaker = getattr(self, "credit_breaker", CreditCircuitBreaker())
         verify = _make_cost_verifier(
             cfg,
             expected_duration_s=dur_hint,
             default_family="Omni 1.2 Flash",
+            max_video_credits=breaker.max_video_credits,
         )
 
         before = {m["media_id"] for m in pm["medias"]}
@@ -753,9 +768,12 @@ class FlowClient:
         await asyncio.sleep(6)
 
         dl_btn = page.locator(build_aria_selector("button", DOWNLOAD_MEDIA_ARIA_LABELS)).first
+        if await dl_btn.count() == 0:
+            dl_btn = page.locator(build_more_vert_trigger_selector()).first
         await dl_btn.click(timeout=15_000)
         await asyncio.sleep(1.5)
 
+        action_key = "upscale_4k" if is_4k else "upscale_1080p"
         label_key = "4K" if is_4k else "1080p"
         candidates = page.locator(".cdk-overlay-container [role=menuitem]").filter(
             has_text=label_key
@@ -771,7 +789,9 @@ class FlowClient:
                     txt = await cand.inner_text()
                 except Exception:
                     continue
-                if any(lbl.lower() in txt.lower() for lbl in UPSCALE_LABELS):
+                if match_menu_item_text(txt, action_key) or any(
+                    lbl.lower() in txt.lower() for lbl in UPSCALE_LABELS
+                ):
                     item = cand
                     break
         item_text = await item.inner_text()
@@ -786,7 +806,11 @@ class FlowClient:
                 ),
                 None,
             )
-        verify_upscale_menu_cost(item_text, is_4k=is_4k, official_4k_cost=official_4k_cost)
+        breaker = getattr(self, "credit_breaker", CreditCircuitBreaker())
+        verify_upscale_menu_cost(
+            item_text, is_4k=is_4k, official_4k_cost=official_4k_cost,
+            max_upscale_1080p_credits=breaker.max_upscale_1080p_credits,
+        )
 
         # Capture direct browser download if triggered, and poll as29s for _upsampled
         dl_events = []

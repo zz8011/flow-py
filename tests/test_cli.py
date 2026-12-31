@@ -40,6 +40,7 @@ EXPECTED_PUBLIC_SYMBOLS = {
     "GeneratedImage", "VideoJob", "VideoStatus", "Credits", "Workflow",
     "MusicCredits", "SongClip", "StemClip", "ProducerTurn",
     "FlowError", "AuthError", "NotLoggedInError", "GenerationError",
+    "CreditLimitExceededError",
     "GenerationTimeout", "PolicyError", "DownloadError", "NoProjectError",
     "UIError", "InvalidArgumentError", "NotFoundError", "FeatureUnavailableError",
     "FlowConfig", "GenerationMode", "GenerationResult", "GenerationStatus",
@@ -72,6 +73,15 @@ EXPECTED_PUBLIC_SYMBOLS = {
     "RESHOOT_POS_CENTER", "RESHOOT_POS_LEFT", "RESHOOT_POS_RIGHT",
     "RESHOOT_POS_HIGH", "RESHOOT_POS_LOW", "RESHOOT_POS_CLOSER", "RESHOOT_POS_FURTHER",
     "CAMERA_PRESETS", "MASK_USAGE_TYPE", "create_removal_mask", "encode_mask_b64",
+    "DEFAULT_MAX_VIDEO_CREDITS", "DEFAULT_MAX_UPSCALE_1080P_CREDITS",
+    "DEFAULT_MIN_VIDEO_DURATION_S", "CreditCircuitBreaker", "check_credit_quote",
+    "parse_credit_cost", "has_nonzero_credit_quote", "MP4VerificationResult",
+    "verify_full_video_mp4", "upscale_1080p_lanczos_fallback",
+    "ensure_1080p_or_lanczos_fallback", "build_extend_concat_filter",
+    "build_extend_concat_command", "concat_extended_videos",
+    "MORE_VERT_ICON_TEXT", "MORE_VERT_ARIA_LABELS", "MENU_ACTION_LABELS",
+    "build_more_vert_trigger_selector", "get_menu_action_labels",
+    "match_menu_item_text", "select_menu_item",
     "MODEL_REGISTRY", "__version__",
 }
 

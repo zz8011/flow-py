@@ -30,6 +30,7 @@ from ._client import FlowClient, CAMERA_MOTIONS, CAMERA_POSITIONS
 from ._ui_interceptor import UIInterceptor, CapturedCall
 from ._exceptions import (
     AuthError,
+    CreditLimitExceededError,
     DownloadError,
     FeatureUnavailableError,
     FlowError,
@@ -41,6 +42,15 @@ from ._exceptions import (
     NotLoggedInError,
     PolicyError,
     UIError,
+)
+from .guardrails import (
+    CreditCircuitBreaker, DEFAULT_MAX_UPSCALE_1080P_CREDITS, DEFAULT_MAX_VIDEO_CREDITS,
+    DEFAULT_MIN_VIDEO_DURATION_S, MENU_ACTION_LABELS, MORE_VERT_ARIA_LABELS, MORE_VERT_ICON_TEXT,
+    MP4VerificationResult, build_extend_concat_command, build_extend_concat_filter,
+    build_more_vert_trigger_selector, check_credit_quote, concat_extended_videos,
+    ensure_1080p_or_lanczos_fallback, get_menu_action_labels, has_nonzero_credit_quote,
+    match_menu_item_text, parse_credit_cost, select_menu_item, upscale_1080p_lanczos_fallback,
+    verify_full_video_mp4,
 )
 from ._api import (
     FlowAPI,
@@ -140,6 +150,7 @@ __all__ = [
     "AuthError",
     "NotLoggedInError",
     "GenerationError",
+    "CreditLimitExceededError",
     "GenerationTimeout",
     "PolicyError",
     "DownloadError",
@@ -205,6 +216,14 @@ __all__ = [
     "MASK_USAGE_TYPE",
     "create_removal_mask",
     "encode_mask_b64",
+    # Guardrails
+    "DEFAULT_MAX_VIDEO_CREDITS", "DEFAULT_MAX_UPSCALE_1080P_CREDITS", "DEFAULT_MIN_VIDEO_DURATION_S",
+    "CreditCircuitBreaker", "check_credit_quote", "parse_credit_cost", "has_nonzero_credit_quote",
+    "MP4VerificationResult", "verify_full_video_mp4", "upscale_1080p_lanczos_fallback",
+    "ensure_1080p_or_lanczos_fallback", "build_extend_concat_filter", "build_extend_concat_command",
+    "concat_extended_videos", "MORE_VERT_ICON_TEXT", "MORE_VERT_ARIA_LABELS", "MENU_ACTION_LABELS",
+    "build_more_vert_trigger_selector", "get_menu_action_labels", "match_menu_item_text",
+    "select_menu_item",
     # Model registry
     "MODEL_REGISTRY",
     "__version__",
