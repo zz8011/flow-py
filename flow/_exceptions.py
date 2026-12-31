@@ -23,6 +23,15 @@ class GenerationError(FlowError):
     pass
 
 
+class CreditLimitExceededError(GenerationError):
+    """Quoted credit cost exceeded the configured circuit-breaker threshold."""
+
+    def __init__(self, message: str, *, quoted_credits: int | None = None,
+                 max_credits: int | None = None, operation: str = "video"):
+        self.quoted_credits, self.max_credits, self.operation = quoted_credits, max_credits, operation
+        super().__init__(message)
+
+
 class InvalidArgumentError(GenerationError):
     """Server returned 400 INVALID_ARGUMENT.
     Usually means a field value is wrong (wrong media UUID, bad model key, etc.)."""

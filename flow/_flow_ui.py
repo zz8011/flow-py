@@ -29,6 +29,10 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 from ._exceptions import GenerationError, NotFoundError
+from .guardrails import (
+    has_nonzero_credit_quote as has_nonzero_credit_quote,
+    parse_credit_cost as parse_credit_cost,
+)
 
 log = logging.getLogger(__name__)
 
@@ -90,54 +94,6 @@ def matches_any_label(text: str, labels: Sequence[str], *, exact: bool = True) -
         if not exact and target in lowered:
             return True
     return False
-
-
-def parse_credit_cost(text: str) -> Optional[int]:
-    """Extract the quoted credit cost — the points that will be charged — from CN/EN UI text."""
-    if not text:
-        return None
-    m = re.search(r"消耗\s*(\d+)\s*个?点数", text)
-    if m:
-        return int(m.group(1))
-    # A balance is not a quote: drop "Balance[:]? N credits" first, otherwise
-    # "Balance: 0 credits. 50 credits will be charged" would parse as 0.
-    text = re.sub(r"\bbalance\b\s*:?\s*\d[\d,]*\s*credits?\b", " ", text, flags=re.I)
-    # "50 credits will be charged" is the most explicit form, so it wins over verb forms
-    m = re.search(r"\b(\d+)\s*credits?\s+will\s+be\s+charged\b", text, re.I)
-    if not m:
-        m = re.search(
-            r"\b(?:use|uses|using|spend|spends|spending|cost|costs|costing|for|requires?)"
-            r"\s*:?\s+(\d+)\s*credits?\b",
-            text,
-            re.I,
-        )
-    if m:
-        return int(m.group(1))
-    m = re.search(r"\b(\d+)\s*credits?\b", text, re.I)
-    if m:
-        return int(m.group(1))
-    return None
-
-
-def has_nonzero_credit_quote(text: str) -> bool:
-    """Return True if *text* quotes a non-zero or unparseable credit charge."""
-    if not text:
-        return False
-    cost = parse_credit_cost(text)
-    if cost is not None:
-        return cost > 0
-    # Bare 免费 / free never clears a charge word ("Try free! Additional credits apply" must
-    # abort). Only an explicit negation, or an explicit zero quote, clears the points it
-    # mentions, so a charge word left outside one — 消耗 / credits / 点数 / 积分 — fails closed.
-    rest = re.sub(
-        r"no\s+credits?\s+(?:will\s+be\s+)?charged"
-        r"|(?:不|无需|无须|不用|不会|不必)(?:消耗|扣除?|使用|花(?:费)?)?\s*(?:点数|积分)"
-        r"|(?<![\d.])0\s*个?\s*(?:点数|积分)",
-        " ",
-        text,
-        flags=re.I,
-    )
-    return bool(re.search(r"消耗|点数|积分|\bcredits?\b", rest, re.I))
 
 
 def parse_duration_s(text: str) -> Optional[int]:
