@@ -757,12 +757,14 @@ class FlowClient:
         timeout_s: int = 120,
     ) -> VideoJob:
         """
-        Upscale a video via the edit-page download menu (1080p = 0 credits FREE).
+        Upscale a video via the edit-page download menu (1080p = 0 credits FREE;
+        4K = paid, verified against HTrJv official credit cost).
 
         Navigates to ``/project/<id>/edit/<workflow_id>``, opens the download
         menu, verifies the credit cost on the menu item against HTrJv, clicks
         the target resolution, and polls ``as29s`` until ``<media_id>_upsampled``
-        has a freshly signed download URL.
+        (1080p) or ``<media_id>_4k_upsampled`` (4K) has a freshly signed
+        download URL.
         """
         rpc = self._api._rpc_client()
         pm = await rpc.list_project_media(self.project_id)
@@ -771,9 +773,11 @@ class FlowClient:
              if m["media_id"] == media_id or m["media_id"].startswith(media_id)),
             None,
         )
+        model_key = ""
         if target is not None:
             media_id = target["media_id"]
             wid = target.get("workflow_id") or workflow_id or self.workflow_id or ""
+            model_key = target.get("model_key") or ""
         else:
             wid = workflow_id or self.workflow_id or ""
         if not wid:
@@ -782,7 +786,7 @@ class FlowClient:
             )
 
         is_4k = resolution.lower() in ("4k", "4096")
-        upsampled_id = f"{media_id}_upsampled"
+        upsampled_id = f"{media_id}_4k_upsampled" if is_4k else f"{media_id}_upsampled"
 
         page = await self._bm.page()
         edit_url = f"https://flow.google.com/project/{self.project_id}/edit/{wid}"
@@ -797,12 +801,23 @@ class FlowClient:
 
         action_key = "upscale_4k" if is_4k else "upscale_1080p"
         label_key = "4K" if is_4k else "1080p"
-        candidates = page.locator(".cdk-overlay-container [role=menuitem]").filter(
-            has_text=label_key
-        )
+        menu_items = page.locator(".cdk-overlay-container [role=menuitem]")
+        candidates = menu_items.filter(has_text=label_key)
         cand_count = await candidates.count()
         if cand_count == 0:
-            raise GenerationError(f"Upscale option '{label_key}' not found in download menu")
+            available_items: list[str] = []
+            for idx in range(await menu_items.count()):
+                try:
+                    raw_txt = await menu_items.nth(idx).inner_text()
+                except Exception:
+                    continue
+                cleaned = re.sub(r"\s+", " ", raw_txt or "").strip()
+                if cleaned:
+                    available_items.append(cleaned)
+            raise GenerationError(
+                f"Upscale option '{label_key}' not found in download menu "
+                f"(model_key={model_key or 'unknown'}, available={available_items!r})"
+            )
         item = candidates.first
         if cand_count > 1:
             for idx in range(cand_count):
@@ -834,7 +849,7 @@ class FlowClient:
             max_upscale_1080p_credits=breaker.max_upscale_1080p_credits,
         )
 
-        # Capture direct browser download if triggered, and poll as29s for _upsampled
+        # Capture direct browser download if triggered, and poll as29s for upsampled ID
         dl_events = []
 
         def on_dl(d):

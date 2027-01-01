@@ -6,6 +6,9 @@ import math
 import subprocess
 from pathlib import Path
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
 from click.testing import CliRunner
 
@@ -415,3 +418,229 @@ def test_static_no_private_flow_imports_no_powershell_and_subprocess_timeouts():
     for sym in flow.__all__:
         if sym != "__version__":
             assert not sym.startswith("_"), f"Private symbol leaked in flow.__all__: {sym}"
+
+
+# ── 7. 4K Upscale Contract (_4k_upsampled) & 360p Menu Diagnostics ──────────
+
+
+class _FakeMenuItemNode:
+    def __init__(self, text: str):
+        self.text = text
+        self.clicks = 0
+
+    async def inner_text(self) -> str:
+        return self.text
+
+    async def click(self, **_kwargs) -> None:
+        self.clicks += 1
+
+
+class _FakeMenuLocator:
+    def __init__(self, items: list[_FakeMenuItemNode]):
+        self._items = items
+
+    def filter(self, *, has_text: str = "") -> "_FakeMenuLocator":
+        needle = has_text.lower()
+        return _FakeMenuLocator([it for it in self._items if needle in it.text.lower()])
+
+    async def count(self) -> int:
+        return len(self._items)
+
+    @property
+    def first(self) -> "_FakeMenuLocator":
+        return _FakeMenuLocator(self._items[:1])
+
+    def nth(self, idx: int) -> "_FakeMenuLocator":
+        return _FakeMenuLocator([self._items[idx]])
+
+    async def inner_text(self) -> str:
+        return self._items[0].text
+
+    async def click(self, **kwargs) -> None:
+        await self._items[0].click(**kwargs)
+
+
+class _FakeUpscaleEditPage:
+    def __init__(self, menu_texts: list[str]):
+        self.dl_clicks = 0
+        self.menu_items = [_FakeMenuItemNode(t) for t in menu_texts]
+        self.listeners: dict[str, list] = {}
+
+    async def goto(self, _url: str, **_kwargs) -> None:
+        return None
+
+    def on(self, event: str, fn) -> None:
+        self.listeners.setdefault(event, []).append(fn)
+
+    def remove_listener(self, event: str, fn) -> None:
+        if event in self.listeners and fn in self.listeners[event]:
+            self.listeners[event].remove(fn)
+
+    def locator(self, selector: str):
+        if "下载媒体内容" in selector or "Download" in selector:
+            dl_node = _FakeMenuItemNode("下载媒体内容")
+
+            async def _click(**_kw):
+                self.dl_clicks += 1
+
+            dl_node.click = _click  # type: ignore[method-assign]
+            return _FakeMenuLocator([dl_node])
+        if selector == ".cdk-overlay-container [role=menuitem]":
+            return _FakeMenuLocator(self.menu_items)
+        return _FakeMenuLocator([])
+
+
+def _make_upscale_test_client(
+    *,
+    media_id: str,
+    model_key: str,
+    menu_texts: list[str],
+    official_4k_cost: int | None,
+    url_map: dict[str, str] | None = None,
+):
+    polled_ids: list[str] = []
+    video_models = (
+        [{"key": "veo_3_1_upsampler_4k", "creditCost": official_4k_cost}]
+        if official_4k_cost is not None
+        else []
+    )
+
+    async def _get_media_url(mid: str) -> str:
+        polled_ids.append(mid)
+        if url_map is not None:
+            return url_map.get(mid, "")
+        return f"https://flow-content.google/video/{mid}.mp4"
+
+    rpc = SimpleNamespace(
+        list_project_media=AsyncMock(
+            return_value={
+                "medias": [
+                    {"media_id": media_id, "workflow_id": "wf-1", "model_key": model_key}
+                ]
+            }
+        ),
+        get_model_config=AsyncMock(return_value={"videoModels": video_models}),
+        get_media_url=AsyncMock(side_effect=_get_media_url),
+    )
+    page = _FakeUpscaleEditPage(menu_texts)
+    bm = SimpleNamespace(page=AsyncMock(return_value=page))
+    client = flow.FlowClient(SimpleNamespace(_rpc_client=lambda: rpc), bm, "proj-1")
+    return client, page, rpc, polled_ids
+
+
+@pytest.mark.asyncio
+async def test_upscale_video_4k_polls_4k_upsampled_and_never_accepts_1080p_suffix(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    media_id = "14e80295-7fc0-4f70-9b48-188700c4602e"
+    client, page, _rpc, polled_ids = _make_upscale_test_client(
+        media_id=media_id,
+        model_key="macaron_cookie_i2v_8s",
+        menu_texts=[
+            "270p\nGIF 动画",
+            "720p\n原始尺寸",
+            "1080p\n已高清重塑",
+            "4K\n已高清重塑 · 消耗 50 个点数",
+        ],
+        official_4k_cost=50,
+        url_map={
+            f"{media_id}_upsampled": "https://flow-content.google/video/wrong_1080p.mp4",
+            f"{media_id}_4k_upsampled": f"https://flow-content.google/video/{media_id}_4k_upsampled.mp4",
+        },
+    )
+
+    job = await client.upscale_video(media_id, resolution="4k")
+
+    assert job.media_name == f"{media_id}_4k_upsampled"
+    assert job.fife_url == f"https://flow-content.google/video/{media_id}_4k_upsampled.mp4"
+    assert polled_ids == [f"{media_id}_4k_upsampled"]
+    assert f"{media_id}_upsampled" not in polled_ids
+    assert [it.clicks for it in page.menu_items] == [0, 0, 0, 1]
+
+
+@pytest.mark.asyncio
+async def test_upscale_video_1080p_keeps_upsampled_suffix(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    media_id = "14e80295-7fc0-4f70-9b48-188700c4602e"
+    client, page, rpc, polled_ids = _make_upscale_test_client(
+        media_id=media_id,
+        model_key="macaron_cookie_i2v_8s",
+        menu_texts=[
+            "270p\nGIF 动画",
+            "720p\n原始尺寸",
+            "1080p\n已高清重塑",
+            "4K\n已高清重塑 · 消耗 50 个点数",
+        ],
+        official_4k_cost=50,
+    )
+
+    job = await client.upscale_video(media_id, resolution="1080p")
+
+    assert job.media_name == f"{media_id}_upsampled"
+    assert polled_ids == [f"{media_id}_upsampled"]
+    rpc.get_model_config.assert_not_awaited()
+    assert [it.clicks for it in page.menu_items] == [0, 0, 1, 0]
+
+
+@pytest.mark.asyncio
+async def test_upscale_video_4k_cn_quote_verified_and_drift_or_missing_fails_closed(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    media_id = "db80928c-0000-0000-0000-000000000001"
+
+    # Price drift: menu quotes 60 credits vs official 50 -> fail-closed, 0 clicks, 0 polls
+    client_drift, page_drift, _rpc_d, polled_d = _make_upscale_test_client(
+        media_id=media_id,
+        model_key="veo_3_1_t2v_lite_4s",
+        menu_texts=["720p\n原始尺寸", "4K\n已高清重塑 · 消耗 60 个点数"],
+        official_4k_cost=50,
+    )
+    with pytest.raises(flow.GenerationError, match="does not match official"):
+        await client_drift.upscale_video(media_id, resolution="4k")
+    assert all(it.clicks == 0 for it in page_drift.menu_items)
+    assert polled_d == []
+
+    # Missing official 4K quote -> fail-closed, 0 clicks, 0 polls
+    client_none, page_none, _rpc_n, polled_n = _make_upscale_test_client(
+        media_id=media_id,
+        model_key="veo_3_1_t2v_lite_4s",
+        menu_texts=["720p\n原始尺寸", "4K\n已高清重塑 · 消耗 50 个点数"],
+        official_4k_cost=None,
+    )
+    with pytest.raises(flow.GenerationError, match="does not match official"):
+        await client_none.upscale_video(media_id, resolution="4k")
+    assert all(it.clicks == 0 for it in page_none.menu_items)
+    assert polled_n == []
+
+
+@pytest.mark.asyncio
+async def test_upscale_video_360p_menu_fail_closed_reports_model_key_and_available_items(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    media_id = "76ac62f4-5999-45e9-830d-381565e98241"
+    client, page, _rpc, polled_ids = _make_upscale_test_client(
+        media_id=media_id,
+        model_key="macaron_cookie_i2v_5s_360p",
+        menu_texts=[
+            "270p\nGIF 动画",
+            "360p\n原始尺寸",
+            "720p\n已高清重塑",
+        ],
+        official_4k_cost=50,
+    )
+
+    with pytest.raises(flow.GenerationError) as exc_info:
+        await client.upscale_video(media_id, resolution="4k")
+
+    msg = str(exc_info.value)
+    assert "macaron_cookie_i2v_5s_360p" in msg
+    assert "270p GIF 动画" in msg
+    assert "360p 原始尺寸" in msg
+    assert "720p 已高清重塑" in msg
+    assert all(it.clicks == 0 for it in page.menu_items)
+    assert polled_ids == []

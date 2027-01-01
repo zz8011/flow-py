@@ -318,3 +318,34 @@ def test_p1_4_edit_cli_forwards_max_video_credits(
         assert res_override.exit_code == 0, res_override.output
 
     assert captured_caps == [15, 30]
+
+
+def test_upscale_cli_4k_omits_free_and_1080p_keeps_free(runner: CliRunner):
+    """4K upscale CLI output must not claim (FREE); 1080p keeps (FREE)."""
+    calls: list[tuple[str, str | None, str]] = []
+
+    async def _fake_upscale(media_id: str, workflow: str | None = None, resolution: str = "1080p"):
+        calls.append((media_id, workflow, resolution))
+        suffix = "_4k_upsampled" if resolution == "4k" else "_upsampled"
+        return SimpleNamespace(media_name=f"{media_id}{suffix}", status="COMPLETE", fife_url="")
+
+    async def _fake_make_client(*_args, **_kwargs):
+        return SimpleNamespace(
+            upscale_video=AsyncMock(side_effect=_fake_upscale),
+            close=AsyncMock(),
+        )
+
+    with patch("flow.cli.main._make_client", side_effect=_fake_make_client):
+        res_4k = runner.invoke(cli, ["upscale", "14e80295-7fc0-4f70", "-r", "4k", "--no-wait"])
+        assert res_4k.exit_code == 0, res_4k.output
+        assert "(free)" not in res_4k.output.lower()
+        assert "4k" in res_4k.output.lower()
+
+        res_1080 = runner.invoke(cli, ["upscale", "14e80295-7fc0-4f70", "-r", "1080p", "--no-wait"])
+        assert res_1080.exit_code == 0, res_1080.output
+        assert "(FREE)" in res_1080.output
+
+    assert calls == [
+        ("14e80295-7fc0-4f70", None, "4k"),
+        ("14e80295-7fc0-4f70", None, "1080p"),
+    ]

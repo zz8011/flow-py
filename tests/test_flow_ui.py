@@ -230,9 +230,14 @@ def test_bilingual_cost_verifier_and_upscale_gate():
     with pytest.raises(GenerationError):
         verify_upscale_menu_cost("1080p Upscaled (10 credits)", is_4k=False)
 
-    # Upscale 4K must match official cost
+    # Upscale 4K must match official cost (including real newline-separated CN menu copy)
     verify_upscale_menu_cost("4K 已高清重塑（消耗 50 个点数）", is_4k=True, official_4k_cost=50)
+    verify_upscale_menu_cost("4K\n已高清重塑 · 消耗 50 个点数", is_4k=True, official_4k_cost=50)
     verify_upscale_menu_cost("4K Upscaled (50 credits)", is_4k=True, official_4k_cost=50)
+    with pytest.raises(GenerationError):
+        verify_upscale_menu_cost("4K\n已高清重塑 · 消耗 60 个点数", is_4k=True, official_4k_cost=50)
+    with pytest.raises(GenerationError):
+        verify_upscale_menu_cost("4K\n已高清重塑 · 消耗 50 个点数", is_4k=True, official_4k_cost=None)
     with pytest.raises(GenerationError):
         verify_upscale_menu_cost("4K Upscaled (99 credits)", is_4k=True, official_4k_cost=50)
     with pytest.raises(GenerationError):
