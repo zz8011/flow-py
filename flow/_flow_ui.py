@@ -444,27 +444,22 @@ class AgentUI:
 
     async def _locate_upload_button_once(self, page):
         """Return a visible upload trigger button inside the open asset picker, or None."""
+        containers = (".cdk-overlay-container", ".mobile-overlay", "[role='dialog']")
+        exclude = ":not([role='tab']):not(.side-nav-list-item):not(.asset-item)"
         scoped_selectors = [
-            ".cdk-overlay-container button.sidebar-upload-btn",
-            ".mobile-overlay button.sidebar-upload-btn",
-            "[role='dialog'] button.sidebar-upload-btn",
+            f"{c} button.sidebar-upload-btn" for c in containers
+        ] + [
+            f"{c} button{exclude}:has(mat-icon:text-is('upload'))" for c in containers
         ]
         for lbl in UPLOAD_MEDIA_LABELS:
             escaped = lbl.replace("\\", "\\\\").replace("'", "\\'")
-            scoped_selectors.append(f".cdk-overlay-container button:has-text('{escaped}')")
-            scoped_selectors.append(f".mobile-overlay button:has-text('{escaped}')")
-            scoped_selectors.append(f"[role='dialog'] button:has-text('{escaped}')")
-        scoped_selectors.extend([
-            ".cdk-overlay-container button:has(mat-icon:text-is('upload'))",
-            ".mobile-overlay button:has(mat-icon:text-is('upload'))",
-        ])
+            for c in containers:
+                scoped_selectors.append(f"{c} button{exclude}:text-is('{escaped}')")
+                scoped_selectors.append(f"{c} button{exclude}:has(:text-is('{escaped}'))")
         for sel in scoped_selectors:
             vis = await self._last_visible(page.locator(sel))
             if vis is not None:
                 return vis
-        loc = await _locate_first_by_text(page, UPLOAD_MEDIA_LABELS, exact=True)
-        if loc is not None:
-            return await self._last_visible(loc)
         return None
 
     async def _switch_to_uploadable_picker_tab(self, page) -> bool:
@@ -532,6 +527,20 @@ class AgentUI:
             await asyncio.sleep(1.5)
         await self._close_overlays(page)
 
+    async def _wait_for_asset_rows(self, page, *, timeout_s: float = 5.0) -> bool:
+        """Wait boundedly for asset rows or an explicit empty-state node inside the open picker."""
+        async def _rows_or_empty() -> bool:
+            if await page.locator(".cdk-overlay-container button.asset-item").count() > 0:
+                return True
+            empty_sel = (
+                ".cdk-overlay-container .empty-state, "
+                ".cdk-overlay-container .no-results, "
+                ".cdk-overlay-container .no-assets"
+            )
+            return await self._first_visible(page.locator(empty_sel)) is not None
+
+        return bool(await self._wait_until(_rows_or_empty, timeout_s=timeout_s, poll_s=0.2))
+
     async def attach_media(self, page, pm: dict, media_id: str) -> dict:
         """Attach a project media item to the prompt box and verify its chip."""
         target = next(
@@ -557,6 +566,7 @@ class AgentUI:
             return target
 
         await self._open_asset_picker(page)
+        await self._wait_for_asset_rows(page)
 
         # Strategy 1: direct match by media_id or workflow poster token(s)
         direct_selectors = [
@@ -578,6 +588,7 @@ class AgentUI:
         for idx in range(6):
             if await page.locator(".cdk-overlay-container button.asset-item").count() == 0:
                 await self._open_asset_picker(page)
+                await self._wait_for_asset_rows(page)
             if title:
                 search = page.locator(
                     build_aria_selector(

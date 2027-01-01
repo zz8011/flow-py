@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -506,19 +507,31 @@ class _DynamicLocator:
     def nth(self, i: int) -> _PickerNode:
         return self._items()[i]
 
-    @property
-    def first(self) -> _PickerNode:
+    def _single(self) -> _PickerNode:
         items = self._items()
         if not items:
-            raise AssertionError("Locator matched 0 elements on .first")
+            raise AssertionError("Locator matched 0 elements")
         return items[0]
 
     @property
-    def last(self) -> _PickerNode:
-        items = self._items()
-        if not items:
-            raise AssertionError("Locator matched 0 elements on .last")
-        return items[-1]
+    def first(self) -> "_DynamicLocator":
+        return _DynamicLocator(lambda: self._items()[:1])
+
+    @property
+    def last(self) -> "_DynamicLocator":
+        return _DynamicLocator(lambda: self._items()[-1:])
+
+    async def is_visible(self) -> bool:
+        return await self._single().is_visible()
+
+    async def get_attribute(self, name: str):
+        return await self._single().get_attribute(name)
+
+    async def inner_text(self) -> str:
+        return await self._single().inner_text()
+
+    async def click(self, **kwargs):
+        await self._single().click(**kwargs)
 
 
 class _FakeKeyboard:
@@ -539,6 +552,10 @@ class _FakeFlowPickerPage:
         backdrop_click_closes: bool = True,
         cookie_bar_open: bool = False,
         unrelated_textarea_visible: bool = False,
+        tab_labels: tuple[str, ...] = ("全部", "样式", "图片", "角色", "上传的内容"),
+        asset_items: tuple[dict[str, str], ...] = (
+            {"src": "mid-default", "text": "ref_default.jpg", "cls": "asset-item asset-item-active"},
+        ),
     ):
         self.url = "https://flow.google.com/project/proj-1"
         self.overlay_pane_open = False
@@ -547,18 +564,28 @@ class _FakeFlowPickerPage:
         self.cookie_bar_open = cookie_bar_open
         self.cookie_bar_dismissals = 0
         self.unrelated_textarea_visible = unrelated_textarea_visible
+        self.tab_labels = tab_labels
+        self.asset_items = list(asset_items)
         self.active_tab = initial_tab
         self.backdrop_click_closes = backdrop_click_closes
         self.picker_renders_after_click = True
-        self.hydrate_after_polls = 0
-        self.editor_polls = 0
+        self.hydrate_after_sleeps = 0
+        self.sleep_ticks = 0
+        self.rows_after_sleeps = 0
+        self.picker_sleep_ticks = 0
         self.chips: list[str] = []
         self.escape_presses = 0
         self.backdrop_clicks = 0
         self.add_trigger_clicks = 0
         self.uploaded_files: list[str] = []
         self.on_upload = None
+        self.on_add_to_prompt = None
         self.keyboard = _FakeKeyboard(self._on_key)
+
+    async def advance_sleep(self, _delay: float = 0.0):
+        self.sleep_ticks += 1
+        if self.overlay_pane_open:
+            self.picker_sleep_ticks += 1
 
     def _on_key(self, key: str):
         if key == "Escape":
@@ -592,6 +619,7 @@ class _FakeFlowPickerPage:
         if self.add_expanded and self.picker_renders_after_click:
             self.overlay_pane_open = True
             self.backdrop_open = True
+            self.picker_sleep_ticks = 0
         else:
             self.overlay_pane_open = False
             self.backdrop_open = False
@@ -599,9 +627,90 @@ class _FakeFlowPickerPage:
     def _upload_button_present(self) -> bool:
         return self.overlay_pane_open and self.active_tab in ("全部", "图片", "视频", "上传的内容", "All", "Uploads")
 
+    def _asset_rows_ready(self) -> bool:
+        return self.overlay_pane_open and self.picker_sleep_ticks >= self.rows_after_sleeps
+
+    def _overlay_buttons(self) -> list[dict]:
+        """Return realistic button descriptors inside `.cdk-overlay-container` when picker is open."""
+        if not self.overlay_pane_open:
+            return []
+        buttons: list[dict] = []
+        for name in self.tab_labels:
+            def _mk_tab(tab_name):
+                def _click(**_kw):
+                    self.active_tab = tab_name
+                return _click
+
+            buttons.append({
+                "classes": {"side-nav-list-item"},
+                "role": "tab",
+                "icon": None,
+                "text": name,
+                "child_texts": [name],
+                "node": _PickerNode(
+                    text=name,
+                    attrs={"role": "tab", "aria-selected": "true" if self.active_tab == name else "false"},
+                    on_click=_mk_tab(name),
+                ),
+            })
+        if self._asset_rows_ready():
+            for item in self.asset_items:
+                txt = item.get("text", "")
+                cls_str = item.get("cls", "asset-item asset-item-active")
+                buttons.append({
+                    "classes": set(cls_str.split()),
+                    "role": None,
+                    "icon": None,
+                    "text": txt,
+                    "child_texts": [txt] if txt else [],
+                    "src": item.get("src", ""),
+                    "node": _PickerNode(text=txt, attrs={"class": cls_str}),
+                })
+        if self._upload_button_present():
+            buttons.append({
+                "classes": {"sidebar-upload-btn"},
+                "role": None,
+                "icon": "upload",
+                "text": "upload\n上传媒体",
+                "child_texts": ["upload", "上传媒体"],
+                "node": _PickerNode(text="upload\n上传媒体", attrs={"class": "sidebar-upload-btn"}),
+            })
+        return buttons
+
+    def _match_overlay_button_selector(self, selector: str) -> list[_PickerNode]:
+        """Evaluate CSS button selector clauses (:not, :has(mat-icon), :has-text, :text-is, :has(:text-is))."""
+        if not selector.startswith(".cdk-overlay-container button"):
+            return []
+        candidates = self._overlay_buttons()
+        matched: list[_PickerNode] = []
+        m_icon = re.search(r":has\(mat-icon:text-is\('([^']+)'\)\)", selector)
+        m_has_text = re.search(r":has-text\('([^']+)'\)", selector)
+        m_has_text_is = re.search(r":has\(:text-is\('([^']+)'\)\)", selector)
+        m_text_is = re.search(r"(?<!mat-icon)(?<!\():text-is\('([^']+)'\)", selector)
+        req_class = "sidebar-upload-btn" if "button.sidebar-upload-btn" in selector else None
+        for btn in candidates:
+            if req_class and req_class not in btn["classes"]:
+                continue
+            if ":not([role='tab'])" in selector and btn["role"] == "tab":
+                continue
+            if ":not(.side-nav-list-item)" in selector and "side-nav-list-item" in btn["classes"]:
+                continue
+            if ":not(.asset-item)" in selector and "asset-item" in btn["classes"]:
+                continue
+            if m_icon and btn["icon"] != m_icon.group(1):
+                continue
+            if m_has_text and m_has_text.group(1).lower() not in btn["text"].lower():
+                continue
+            if m_has_text_is and not any(t == m_has_text_is.group(1) for t in btn["child_texts"]):
+                continue
+            if m_text_is and btn["text"].strip() != m_text_is.group(1):
+                continue
+            matched.append(btn["node"])
+        return matched
+
     async def goto(self, url: str, **_kwargs):
         self.url = url
-        self.editor_polls = 0
+        self.sleep_ticks = 0
 
     def expect_file_chooser(self, timeout: int = 15_000):
         return _FakeFileChooserCtx({"uploaded_files": self.uploaded_files, "on_upload": self.on_upload})
@@ -609,9 +718,7 @@ class _FakeFlowPickerPage:
     def get_by_text(self, text: str, exact: bool = True):
         def resolve():
             if text in ("添加到提示", "Add to prompt") and self.overlay_pane_open:
-                return [_PickerNode(text=text)]
-            # Note: live DOM button innerText is "upload\n上传媒体"; exact text match on button fails
-            # if only the button (not inner span) is queried, simulating text-only mismatch.
+                return [_PickerNode(text=text, on_click=self.on_add_to_prompt)]
             return []
 
         return _DynamicLocator(resolve)
@@ -626,33 +733,39 @@ class _FakeFlowPickerPage:
                 if self.backdrop_open:
                     return [_PickerNode(on_click=self._on_backdrop_click)]
                 return []
-            if "flow-add-menu-popover-content" in selector or "button.asset-item" in selector:
-                if ".cdk-overlay-container button.asset-item" == selector:
-                    return [_PickerNode(attrs={"class": "asset-item asset-item-active"})] if self.overlay_pane_open else []
+            if selector == ".cdk-overlay-container button.asset-item":
+                if not self._asset_rows_ready():
+                    return []
+                return [
+                    _PickerNode(text=item.get("text", ""), attrs={"class": item.get("cls", "asset-item asset-item-active")})
+                    for item in self.asset_items
+                ]
+            if selector.startswith(".cdk-overlay-container button.asset-item:has([src*="):
+                if not self._asset_rows_ready():
+                    return []
+                token = selector.split("'", 2)[1]
+                return [
+                    _PickerNode(text=item.get("text", ""), attrs={"class": item.get("cls", "asset-item asset-item-active")})
+                    for item in self.asset_items
+                    if token in item.get("src", "")
+                ]
+            if ".empty-state" in selector or ".no-results" in selector:
+                return []
+            if "flow-add-menu-popover-content" in selector:
                 if self.overlay_pane_open:
                     return [_PickerNode(text="picker-surface")]
                 return []
-            if "sidebar-upload-btn" in selector or "mat-icon:text-is('upload')" in selector:
-                if self._upload_button_present():
-                    return [_PickerNode(text="upload\n上传媒体")]
-                return []
-            if ".side-nav-list-item" in selector or "[role='tab']" in selector:
+            if selector.startswith((".cdk-overlay-container button", ".mobile-overlay button", "[role='dialog'] button")) and (
+                "sidebar-upload-btn" in selector
+                or "mat-icon:text-is(" in selector
+                or ":has-text(" in selector
+                or ":text-is(" in selector
+            ):
+                return self._match_overlay_button_selector(selector)
+            if (".side-nav-list-item" in selector or "[role='tab']" in selector) and ":not(" not in selector:
                 if not self.overlay_pane_open:
                     return []
-                tabs = []
-                for name in ("全部", "样式", "图片", "角色", "上传的内容"):
-                    def _mk(tab_name):
-                        def _click(**_kw):
-                            self.active_tab = tab_name
-                        return _click
-                    tabs.append(
-                        _PickerNode(
-                            text=name,
-                            attrs={"aria-selected": "true" if self.active_tab == name else "false"},
-                            on_click=_mk(name),
-                        )
-                    )
-                return tabs
+                return [b["node"] for b in self._overlay_buttons() if b["role"] == "tab"]
             if "在提示框中添加素材" in selector or "add-menu-trigger" in selector:
                 if "[aria-expanded='true']" in selector:
                     if self.add_expanded:
@@ -677,8 +790,7 @@ class _FakeFlowPickerPage:
                 or "flow-prompt-box" in selector
                 or selector in ("[contenteditable='true']", "[role='textbox']")
             ):
-                self.editor_polls += 1
-                if self.editor_polls > self.hydrate_after_polls:
+                if self.sleep_ticks >= self.hydrate_after_sleeps:
                     return [_PickerNode(visible=True, text="prompt-box-prosemirror")]
                 return []
             if "edit_square" in selector:
@@ -690,7 +802,7 @@ class _FakeFlowPickerPage:
                 return [_PickerNode() for c in self.chips if token in c]
             if "detail-add-to-prompt-btn" in selector:
                 if self.overlay_pane_open:
-                    return [_PickerNode(text="添加到提示")]
+                    return [_PickerNode(text="添加到提示", on_click=self.on_add_to_prompt)]
                 return []
             if "cdk-overlay-pane" in selector:
                 return [_PickerNode()] if self.overlay_pane_open else []
@@ -814,17 +926,23 @@ async def test_upload_media_three_consecutive_refs_clean_state_machine(tmp_path,
 
 @pytest.mark.asyncio
 async def test_open_session_waits_for_async_spa_hydration_without_edit_square(monkeypatch):
-    """Negative test: new Flow Agent UI hydrates after initial hidden textarea and has no edit_square."""
-    monkeypatch.setattr("flow._flow_ui.asyncio.sleep", AsyncMock())
+    """Negative test: new Flow Agent UI hydrates only after real sleep polls (kills single-_find_box mutant)."""
     page = _FakeFlowPickerPage()
-    page.hydrate_after_polls = 3  # Simulates >6s SPA hydration where initial textarea is hidden
+    page.hydrate_after_sleeps = 3  # Editor stays absent until 3 polling sleeps elapse
+    sleep_mock = AsyncMock(side_effect=page.advance_sleep)
+    monkeypatch.setattr("flow._flow_ui.asyncio.sleep", sleep_mock)
 
     ui = AgentUI(browser_manager=None, project_id="proj-1")
     ui._ensure_confirm_always = AsyncMock()
+    # Prove a single _find_box() with 0 sleeps cannot observe the editor yet
+    await page.goto(ui.project_url)
+    assert await ui._find_box(page) is None
+
     box = await ui.open_session(page)
 
     assert box is not None
-    assert page.editor_polls > 3
+    assert page.sleep_ticks >= 3
+    assert sleep_mock.await_count >= 3
 
 
 @pytest.mark.asyncio
@@ -893,12 +1011,13 @@ async def test_cookie_notification_bar_dismissed_before_open_session_and_asset_p
 @pytest.mark.asyncio
 async def test_video_start_and_frames_path_hydrates_dismisses_cookie_and_uploads(tmp_path, monkeypatch):
     """Regression test: flow video --start / flow frames (generate_video start_image) passes open_session + upload_media."""
-    monkeypatch.setattr("flow._flow_ui.asyncio.sleep", AsyncMock())
     start_frame = tmp_path / "start_frame.png"
     start_frame.write_bytes(b"png-bytes")
 
     page = _FakeFlowPickerPage(initial_tab="角色", cookie_bar_open=True)
-    page.hydrate_after_polls = 2
+    page.hydrate_after_sleeps = 2
+    sleep_mock = AsyncMock(side_effect=page.advance_sleep)
+    monkeypatch.setattr("flow._flow_ui.asyncio.sleep", sleep_mock)
     medias: list[dict] = []
 
     def on_upload(_path: str):
@@ -931,8 +1050,72 @@ async def test_video_start_and_frames_path_hydrates_dismisses_cookie_and_uploads
     assert len(jobs) == 1
     assert jobs[0].media_name == "vid-1"
     assert len(page.uploaded_files) == 1
+    assert sleep_mock.await_count >= 2
     assert page.cookie_bar_open is False
     assert page.active_tab == "全部"
     assert page.overlay_pane_open is False
     assert page.backdrop_open is False
     run_turn_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_locate_upload_button_ignores_uploads_tab_and_upload_titled_asset_item(monkeypatch):
+    """P1-1 negative test: on non-uploadable tab, never misfire on '上传的内容'/'Uploads' tab or 'Upload' asset-item."""
+    page = _FakeFlowPickerPage(
+        initial_tab="角色",
+        tab_labels=("All", "Style", "Character", "Uploads", "上传的内容"),
+        asset_items=(
+            {"src": "mid-up-1", "text": "Upload_frame_01.png", "cls": "asset-item"},
+            {"src": "mid-up-2", "text": "上传测试素材", "cls": "asset-item"},
+        ),
+    )
+    sleep_mock = AsyncMock(side_effect=page.advance_sleep)
+    monkeypatch.setattr("flow._flow_ui.asyncio.sleep", sleep_mock)
+
+    ui = AgentUI(browser_manager=None, project_id="proj-1")
+    await ui._open_asset_picker(page)
+
+    # On non-uploadable tab ('角色'), _locate_upload_button_once must return None rather than matching tab/asset-item
+    assert await ui._locate_upload_button_once(page) is None
+
+    # _find_upload_trigger must switch to an uploadable tab and return the real upload button
+    btn = await ui._find_upload_trigger(page)
+    assert btn is not None
+    assert await btn.get_attribute("class") == "sidebar-upload-btn"
+    assert page.active_tab in ("All", "Uploads", "上传的内容")
+
+
+@pytest.mark.asyncio
+async def test_attach_media_waits_for_async_asset_rows_after_picker_mounts(monkeypatch):
+    """P1-3 regression test: attach_media waits for async asset rows that populate after picker shell mounts."""
+    page = _FakeFlowPickerPage(
+        asset_items=(
+            {"src": "https://flow.google.com/asb/tok-async-99", "text": "scene_01", "cls": "asset-item asset-item-active"},
+        ),
+    )
+    page.rows_after_sleeps = 3
+
+    def _on_add(**_kwargs):
+        page.chips.append("tok-async-99")
+
+    page.on_add_to_prompt = _on_add
+    sleep_mock = AsyncMock(side_effect=page.advance_sleep)
+    monkeypatch.setattr("flow._flow_ui.asyncio.sleep", sleep_mock)
+
+    pm = {
+        "medias": [
+            {
+                "media_id": "mid-async-99",
+                "workflow_id": "wf-async-99",
+                "display_name": "scene_01",
+                "poster_url": "https://flow.google.com/asb/tok-async-99",
+            }
+        ]
+    }
+    ui = AgentUI(browser_manager=None, project_id="proj-1")
+    attached = await ui.attach_media(page, pm, "mid-async-99")
+
+    assert attached["media_id"] == "mid-async-99"
+    assert page.picker_sleep_ticks >= 3
+    assert sleep_mock.await_count >= 3
+    assert page.overlay_pane_open is False
