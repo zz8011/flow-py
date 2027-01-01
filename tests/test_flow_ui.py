@@ -1119,3 +1119,412 @@ async def test_attach_media_waits_for_async_asset_rows_after_picker_mounts(monke
     assert page.picker_sleep_ticks >= 3
     assert sleep_mock.await_count >= 3
     assert page.overlay_pane_open is False
+
+
+# ── _submit (ProseMirror / CJK / chip busy / scoped submit button) ──────────
+
+
+class _SubmitNode:
+    def __init__(
+        self,
+        *,
+        visible: bool = True,
+        enabled: bool = True,
+        attrs: dict[str, str] | None = None,
+        text: str = "",
+        on_click=None,
+        get_text=None,
+    ):
+        self.visible = visible
+        self.enabled = enabled
+        self.attrs = dict(attrs or {})
+        self.text = text
+        self.on_click = on_click
+        self._get_text = get_text
+        self.clicks = 0
+
+    async def is_visible(self) -> bool:
+        return self.visible
+
+    async def is_enabled(self) -> bool:
+        return self.enabled and self.attrs.get("aria-disabled") != "true"
+
+    async def get_attribute(self, name: str):
+        return self.attrs.get(name)
+
+    async def inner_text(self) -> str:
+        return self._get_text() if self._get_text else self.text
+
+    async def evaluate(self, script: str):
+        if "focus" in script:
+            return None
+        if "value" in script or "innerText" in script or "textContent" in script:
+            return self._get_text() if self._get_text else self.text
+        return self.attrs.get("class", "")
+
+    async def click(self, **kwargs):
+        if not await self.is_enabled():
+            raise TimeoutError("Locator.click: Timeout 15000ms exceeded — element is disabled")
+        self.clicks += 1
+        if self.on_click:
+            res = self.on_click(**kwargs)
+            if hasattr(res, "__await__"):
+                await res
+
+
+class _FakeSubmitKeyboard:
+    def __init__(self, page: "_FakeSubmitPage"):
+        self._page = page
+
+    async def press(self, key: str):
+        self._page.pressed_keys.append(key)
+
+    async def insert_text(self, text: str):
+        self._page.insert_text_calls.append(text)
+        if self._page.editor_focused and self._page.accept_text:
+            self._page.editor_text += text
+
+    async def type(self, text: str, delay: int = 0):
+        self._page.type_calls.append(text)
+        # Simulate Flow ProseMirror submitting & clearing editor if raw newline hits Enter
+        if "\n" in text:
+            self._page.editor_text = ""
+            return
+        if self._page.editor_focused and self._page.accept_text:
+            self._page.editor_text += text
+
+
+class _FakeSubmitPage:
+    """Fake modeling 2027 flow-base-prompt-box ProseMirror + scoped submit button."""
+
+    def __init__(
+        self,
+        *,
+        busy_chip_ticks: int = 0,
+        enable_after_ticks: int = 0,
+        always_disabled: bool = False,
+        accept_text: bool = True,
+    ):
+        self.editor_text = ""
+        self.editor_focused = False
+        self.busy_chip_ticks = busy_chip_ticks
+        self.enable_after_ticks = enable_after_ticks
+        self.always_disabled = always_disabled
+        self.accept_text = accept_text
+        self.sleep_ticks = 0
+        self.pressed_keys: list[str] = []
+        self.insert_text_calls: list[str] = []
+        self.type_calls: list[str] = []
+        self.scoped_submit_clicks = 0
+        self.unrelated_arrow_clicks = 0
+        self.keyboard = _FakeSubmitKeyboard(self)
+
+    async def advance_sleep(self, _delay: float = 0.0):
+        self.sleep_ticks += 1
+
+    def _scoped_enabled(self) -> bool:
+        if self.always_disabled:
+            return False
+        if self.sleep_ticks < self.busy_chip_ticks:
+            return False
+        if not self.editor_text.strip():
+            return False
+        return self.sleep_ticks >= self.enable_after_ticks
+
+    def _make_editor(self) -> _SubmitNode:
+        def _on_focus(**_kw):
+            self.editor_focused = True
+
+        return _SubmitNode(
+            visible=True,
+            enabled=True,
+            attrs={"contenteditable": "true", "class": "ProseMirror"},
+            on_click=_on_focus,
+            get_text=lambda: self.editor_text,
+        )
+
+    def _make_scoped_submit(self) -> _SubmitNode:
+        enabled = self._scoped_enabled()
+
+        def _on_click(**_kw):
+            self.scoped_submit_clicks += 1
+
+        cls = "generate-icon-button" + ("" if enabled else " mat-mdc-button-disabled")
+        return _SubmitNode(
+            visible=True,
+            enabled=enabled,
+            attrs={"aria-label": "开始生成", "class": cls},
+            text="arrow_forward",
+            on_click=_on_click,
+        )
+
+    def _make_unrelated_disabled_arrow(self) -> _SubmitNode:
+        def _on_click(**_kw):
+            self.unrelated_arrow_clicks += 1
+
+        return _SubmitNode(
+            visible=True,
+            enabled=False,
+            attrs={"aria-label": "视频默认设置", "class": "video-defaults-row mat-mdc-button-disabled"},
+            text="arrow_forward",
+            on_click=_on_click,
+        )
+
+    def locator(self, selector: str):
+        def resolve():
+            if "glue-cookie-notification-bar" in selector or ".cdk-overlay" in selector or ".mobile-overlay" in selector:
+                return []
+            if "add-menu-trigger" in selector or "在提示框中添加素材" in selector:
+                return []
+            if "aria-busy='true'" in selector:
+                if self.sleep_ticks < self.busy_chip_ticks:
+                    return [_SubmitNode(visible=True, attrs={"aria-busy": "true"})]
+                return []
+            if "flow-base-prompt-box" in selector and (
+                "generate-icon-button" in selector
+                or "开始生成" in selector
+                or "arrow_forward" in selector
+            ):
+                return [self._make_scoped_submit()]
+            # Global unscoped arrow_forward puts an unrelated disabled button LAST!
+            if selector == "button:has-text('arrow_forward')":
+                return [self._make_scoped_submit(), self._make_unrelated_disabled_arrow()]
+            if "ProseMirror" in selector or "contenteditable" in selector or "textbox" in selector:
+                return [self._make_editor()]
+            return []
+
+        return _DynamicLocator(resolve)
+
+
+@pytest.mark.asyncio
+async def test_submit_inserts_chinese_multiline_waits_for_chip_and_clicks_scoped_button(monkeypatch):
+    """Negative test: global disabled arrow_forward + busy chip + CJK multiline must not timeout _submit."""
+    page = _FakeSubmitPage(busy_chip_ticks=2, enable_after_ticks=3)
+    monkeypatch.setattr("flow._flow_ui.asyncio.sleep", AsyncMock(side_effect=page.advance_sleep))
+
+    ui = AgentUI(browser_manager=None, project_id="proj-1")
+    box = await ui._find_box(page)
+    await ui._submit(page, box, "用这张图片作为首帧生成一段视频：\n江豚跃出鄱阳湖水面，时长 4 秒。")
+
+    assert page.scoped_submit_clicks == 1
+    assert page.unrelated_arrow_clicks == 0
+    assert len(page.insert_text_calls) == 1
+    assert "\n" not in page.insert_text_calls[0]
+    assert "江豚跃出鄱阳湖水面" in page.editor_text
+
+
+@pytest.mark.asyncio
+async def test_submit_fails_closed_when_editor_empty_or_button_stays_disabled(monkeypatch):
+    """Negative test: empty editor or permanently disabled scoped submit button raises GenerationError."""
+    monkeypatch.setattr("flow._flow_ui.asyncio.sleep", AsyncMock())
+
+    # 1. Editor never receives text
+    page_empty = _FakeSubmitPage(accept_text=False)
+    ui = AgentUI(browser_manager=None, project_id="proj-1")
+    box_empty = await ui._find_box(page_empty)
+    with pytest.raises(GenerationError, match="editor|empty"):
+        await ui._submit(page_empty, box_empty, "生成一段中文视频")
+    assert page_empty.scoped_submit_clicks == 0
+
+    # 2. Editor has text, but submit button stays disabled
+    page_dis = _FakeSubmitPage(always_disabled=True)
+    box_dis = await ui._find_box(page_dis)
+    with pytest.raises(GenerationError, match="disabled"):
+        await ui._submit(page_dis, box_dis, "生成一段中文视频")
+    assert page_dis.scoped_submit_clicks == 0
+
+
+# ── 2027 Confirmation Card (_wait_card / _FIND_LIVE_APPROVE / _approve / verify_cost) ──
+
+
+class _FakeCardPage:
+    """Fake modeling 2027 compact card (collapsed/expanded) and /chat/ confirmation card."""
+
+    def __init__(
+        self,
+        *,
+        collapsed_initially: bool = False,
+        card_only_in_conversation: bool = False,
+        card_text: str = "要消耗 12 个点数，生成 1 个视频吗？\n批准\n在项目中一律批准\n拒绝",
+        stop_ticks: int = 10,
+    ):
+        self.collapsed = collapsed_initially
+        self.card_only_in_conversation = card_only_in_conversation
+        self.in_conversation = False
+        self.card_text = card_text
+        self.stop_ticks = stop_ticks
+        self.sleep_ticks = 0
+        self.expand_clicks = 0
+        self.open_conv_clicks = 0
+
+    async def advance_sleep(self, _delay: float = 0.0):
+        self.sleep_ticks += 1
+
+    def _card_is_live(self) -> bool:
+        if self.card_only_in_conversation:
+            return self.in_conversation
+        return not self.collapsed
+
+    async def evaluate(self, script: str):
+        if "出了点问题" in script:
+            return False
+        if "hasCost" in script:
+            return self.card_text if self._card_is_live() else ""
+        # _FIND_LIVE_APPROVE
+        return 1 if self._card_is_live() else 0
+
+    def locator(self, selector: str):
+        def resolve():
+            if "card-expand-button" in selector or "展开卡片" in selector:
+                if self.collapsed and not self.in_conversation:
+                    def _expand(**_kw):
+                        self.expand_clicks += 1
+                        self.collapsed = False
+
+                    return [_SubmitNode(
+                        visible=True,
+                        attrs={"aria-label": "展开卡片", "aria-expanded": "false"},
+                        text="expand_less",
+                        on_click=_expand,
+                    )]
+                return []
+            if "open-conversation-row-trigger" in selector or "在对话中打开" in selector:
+                if self.card_only_in_conversation and not self.in_conversation:
+                    def _open_conv(**_kw):
+                        self.open_conv_clicks += 1
+                        self.in_conversation = True
+
+                    return [_SubmitNode(
+                        visible=True,
+                        attrs={"aria-label": "在对话中打开", "class": "open-conversation-row-trigger"},
+                        on_click=_open_conv,
+                    )]
+                return []
+            if "stop-icon-button" in selector or "停止" in selector or ":has-text('stop')" in selector:
+                if self.sleep_ticks < self.stop_ticks:
+                    return [_SubmitNode(visible=True, attrs={"aria-label": "停止", "class": "stop-icon-button"}, text="stop")]
+                return []
+            return []
+
+        return _DynamicLocator(resolve)
+
+
+@pytest.mark.asyncio
+async def test_wait_card_auto_expands_collapsed_2027_compact_card(monkeypatch):
+    """Negative test: collapsed compact card with live stop-icon-button must expand instead of timing out 150s."""
+    page = _FakeCardPage(collapsed_initially=True, stop_ticks=20)
+    monkeypatch.setattr("flow._flow_ui.asyncio.sleep", AsyncMock(side_effect=page.advance_sleep))
+
+    ui = AgentUI(browser_manager=None, project_id="proj-1")
+    text = await ui._wait_card(page, timeout_s=30)
+
+    assert page.expand_clicks == 1
+    assert text is not None
+    assert parse_credit_cost(text) == 12
+
+
+@pytest.mark.asyncio
+async def test_wait_card_opens_conversation_when_card_not_in_compact_view(monkeypatch):
+    """Negative test: when turn settles without compact permission actions, click open-conversation trigger."""
+    page = _FakeCardPage(
+        collapsed_initially=False,
+        card_only_in_conversation=True,
+        card_text="I will generate a 4-second video with Omni 1.2 Flash.\nUse 12 credits to start generating?",
+        stop_ticks=1,
+    )
+    monkeypatch.setattr("flow._flow_ui.asyncio.sleep", AsyncMock(side_effect=page.advance_sleep))
+
+    ui = AgentUI(browser_manager=None, project_id="proj-1")
+    text = await ui._wait_card(page, timeout_s=30)
+
+    assert page.open_conv_clicks == 1
+    assert text is not None
+    assert parse_credit_cost(text) == 12
+
+
+def test_js_probes_cover_2027_permission_actions_and_ignore_readonly_history():
+    """Structural check: JS probes recognize 2027 permission containers and exclude read-only/aria-disabled cards."""
+    assert "flow-permission-actions" in _FIND_LIVE_APPROVE
+    assert "flow-permission-message" in _FIND_LIVE_APPROVE
+    assert "read-only" in _FIND_LIVE_APPROVE
+    assert "aria-disabled" in _FIND_LIVE_APPROVE
+    # Fallback must never revive dead/read-only cards inside 2027 permission containers
+    assert "closest?.('flow-permission-actions, flow-permission-message')" in _FIND_LIVE_APPROVE
+    assert "flow-agent-response-header" in _CARD_TEXT
+    assert "flow-permission-message" in _CARD_TEXT
+    assert "flow-prompt-box" in _CARD_TEXT
+
+
+@pytest.mark.asyncio
+async def test_approve_prefers_2027_permission_actions_and_ignores_always_approve_and_readonly():
+    """Negative test: _approve skips read-only historical cards and '在项目中一律批准', clicks only live '批准'."""
+    dead_radio = _SubmitNode(
+        visible=True,
+        enabled=False,
+        attrs={"role": "radio", "class": "option-row selected read-only", "aria-disabled": "true", "aria-label": "批准"},
+        text="check\n批准",
+    )
+    always_btn = _SubmitNode(
+        visible=True,
+        enabled=True,
+        attrs={"class": "mdc-button flow-button-primary"},
+        text="check\n在项目中一律批准",
+    )
+    live_btn = _SubmitNode(
+        visible=True,
+        enabled=True,
+        attrs={"class": "mdc-button flow-button-primary"},
+        text="check\n批准",
+    )
+
+    class _CardApprovePage:
+        def locator(self, selector: str):
+            def resolve():
+                if "flow-permission-actions" in selector:
+                    return [always_btn, live_btn]
+                if "flow-permission-message" in selector:
+                    return [dead_radio]
+                return []
+
+            return _DynamicLocator(resolve)
+
+        def get_by_text(self, _text: str, exact: bool = True):
+            return _DynamicLocator(lambda: [])
+
+    ui = AgentUI(browser_manager=None, project_id="proj-1")
+    ok = await ui._approve(_CardApprovePage())
+    assert ok is True
+    assert dead_radio.clicks == 0
+    assert always_btn.clicks == 0
+    assert live_btn.clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_generate_video_compact_card_verify_cost_fail_closed(monkeypatch):
+    """Regression + negative test: compact card (cost only, no model name) verifies against HTrJv & enforces cap."""
+    omni_cfg = {
+        "videoModels": [
+            {"displayName": "Omni 1.2 Flash", "durationS": 3, "creditCost": 3},
+            {"displayName": "Omni 1.2 Flash", "durationS": 3, "creditCost": 9},
+            {"displayName": "Omni 1.2 Flash", "durationS": 4, "creditCost": 4},
+            {"displayName": "Omni 1.2 Flash", "durationS": 4, "creditCost": 12},
+            {"displayName": "Omni 1.2 Flash", "durationS": 5, "creditCost": 15},
+            {"displayName": "Omni 1.2 Flash", "durationS": 6, "creditCost": 18},
+        ]
+    }
+    client, run_turn = _client_capturing_turns(monkeypatch, cfg=omni_cfg)
+    await client.generate_video(
+        "江豚跃出水面，时长 4 秒，分辨率 720p",
+        model="Omni 1.2 Flash",
+        start_image="media-porpoise",
+    )
+    verify = run_turn.await_args.kwargs["verify_cost"]
+
+    # Real 2027 compact card text (quotes cost only, no model name or duration)
+    assert verify(AgentUI.parse_card("要消耗 12 个点数，生成 1 个视频吗？")) is True
+    # Over default 15cr cap -> MUST fail closed
+    assert verify(AgentUI.parse_card("要消耗 18 个点数，生成 1 个视频吗？")) is False
+    # Wrong duration tier (15cr is 5s, not 4s) -> MUST fail closed
+    assert verify(AgentUI.parse_card("要消耗 15 个点数，生成 1 个视频吗？")) is False
+    # Missing credit quote -> MUST fail closed
+    assert verify(AgentUI.parse_card("开始生成这 1 个视频吗？")) is False
