@@ -91,10 +91,15 @@ SEARCH_ASSET_ARIA_LABELS = (
     "Search",
 )
 STOP_ARIA_LABELS = ("停止", "Stop", "Stop generating")
+SUBMIT_ARIA_LABELS = ("开始生成", "Generate", "Send", "Submit", "发送")
+EXPAND_CARD_ARIA_LABELS = ("展开卡片", "Expand card")
+OPEN_CONVERSATION_ARIA_LABELS = ("在对话中打开", "Open in conversation", "Open conversation")
 DOWNLOAD_MEDIA_ARIA_LABELS = ("下载媒体内容", "Download media", "Download")
 CONFIRM_ALWAYS_LABELS = ("始终", "Always")
 UPSCALE_LABELS = ("高清重塑", "Upscaled", "Upscale")
 ERROR_TEXTS = ("出了点问题", "Something went wrong")
+PROMPT_BOX_BUSY_CHIP_SELECTOR = "flow-base-prompt-box flow-ingredient-chip [aria-busy='true']"
+AGENT_SETTINGS_BUTTON_SELECTOR = "flow-base-prompt-box button.agent-settings-button"
 
 
 def build_aria_selector(
@@ -117,6 +122,26 @@ def build_add_media_trigger_selector(*, suffix: str = "") -> str:
     """Build selector for the prompt-box add-media trigger (bilingual aria-label + class)."""
     aria_sel = build_aria_selector("button", ADD_MEDIA_ARIA_LABELS, suffix=suffix)
     return f"{aria_sel}, {ADD_MEDIA_TRIGGER_FALLBACK}{suffix}"
+
+
+PROMPT_BOX_SUBMIT_SELECTOR = ", ".join((
+    "flow-base-prompt-box button.generate-icon-button",
+    build_aria_selector("button", SUBMIT_ARIA_LABELS, prefix="flow-base-prompt-box "),
+    "flow-base-prompt-box button:has-text('arrow_forward')",
+))
+STOP_BUTTON_SELECTOR = ", ".join((
+    "flow-base-prompt-box button.stop-icon-button",
+    build_aria_selector("button", STOP_ARIA_LABELS, prefix="flow-base-prompt-box "),
+    "flow-base-prompt-box button:has-text('stop')",
+))
+CARD_EXPAND_BUTTON_SELECTOR = ", ".join((
+    "flow-prompt-box button.card-expand-button[aria-expanded='false']",
+    build_aria_selector("button", EXPAND_CARD_ARIA_LABELS, prefix="flow-prompt-box "),
+))
+OPEN_CONVERSATION_TRIGGER_SELECTOR = ", ".join((
+    "flow-prompt-box button.open-conversation-row-trigger",
+    build_aria_selector("button", OPEN_CONVERSATION_ARIA_LABELS, prefix="flow-prompt-box "),
+))
 
 
 def matches_any_label(text: str, labels: Sequence[str], *, exact: bool = True) -> bool:
@@ -166,30 +191,115 @@ async def _locate_first_by_text(page, labels: Sequence[str], *, exact: bool = Tr
 _APPROVE_LABELS_JS = json.dumps([s.lower() for s in APPROVE_LABELS], ensure_ascii=False)
 _ERROR_TEXTS_JS = json.dumps([s.lower() for s in ERROR_TEXTS], ensure_ascii=False)
 
-_FIND_LIVE_APPROVE = f"""() => {{
+# Shared JS label extractor for 2027 buttons/radios: clones the inner label
+# (or control root) and strips inline mat-icon / .mat-icon / svg elements so
+# `<button><mat-icon>check</mat-icon><span class="mdc-button__label">批准</span></button>`
+# yields "批准" instead of "check批准".
+_EXTRACT_CONTROL_LABEL_BODY_JS = """
+  const extractControlText = el => {
+    if (!el) return '';
+    const normSpace = s => (s || '').replace(/\\s+/g, ' ').trim();
+    const readClean = node => {
+      const clone = node?.cloneNode ? node.cloneNode(true) : null;
+      if (clone) {
+        clone.querySelectorAll?.('mat-icon, .mat-icon, svg').forEach(n => n.remove());
+        return normSpace(clone.innerText || clone.textContent);
+      }
+      return normSpace(node?.innerText || node?.textContent);
+    };
+    const inner = el.querySelector?.(':scope > .mdc-button__label, :scope > .option-label');
+    if (inner) {
+      const innerText = readClean(inner);
+      if (innerText) return innerText;
+    }
+    return readClean(el);
+  };
+"""
+
+_EXTRACT_CONTROL_LABEL_JS = f"""el => {{
+{_EXTRACT_CONTROL_LABEL_BODY_JS}
+  return extractControlText(el);
+}}"""
+
+# Shared JS matcher for 2027 compact cards (flow-permission-actions), full chat
+# cards (flow-permission-message), and legacy side-panel controls; rejects
+# dimmed, read-only, disabled, and aria-disabled historical controls.
+_LIVE_APPROVE_COLLECT_JS = f"""
   const labels = {_APPROVE_LABELS_JS};
-  const els = Array.from(document.querySelectorAll('span, div, button'));
-  const hits = els.filter(e => labels.includes((e.innerText || '').trim().toLowerCase())
-    && !(e.className || '').toString().includes('dimmed'));
+  const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+{_EXTRACT_CONTROL_LABEL_BODY_JS}
+  const isDead = el => {{
+    if (!el) return true;
+    const cls = (el.className || '').toString();
+    if (cls.includes('dimmed') || cls.includes('read-only') || cls.includes('mat-mdc-button-disabled')) return true;
+    if (el.disabled === true || el.getAttribute?.('aria-disabled') === 'true') return true;
+    if (el.getAttribute?.('aria-hidden') === 'true') return true;
+    return false;
+  }};
+  const isVisible = el => {{
+    if (!el) return false;
+    if (el.offsetParent !== null) return true;
+    const st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    return !!(st && st.display !== 'none' && st.visibility !== 'hidden' && st.position === 'fixed');
+  }};
+  const controlLabel = el => {{
+    const aria = norm(el.getAttribute?.('aria-label'));
+    if (labels.includes(aria)) return aria;
+    return norm(extractControlText(el));
+  }};
+  const isLiveControl = el => {{
+    if (!el || !isVisible(el)) return false;
+    const ctrl = el.closest?.('button, [role="radio"], [role="button"], .option-row');
+    if (isDead(el) || (ctrl && isDead(ctrl))) return false;
+    return labels.includes(controlLabel(el));
+  }};
+  let hits = Array.from(document.querySelectorAll(
+    'flow-permission-actions button, flow-permission-message [role="radio"]'
+  )).filter(isLiveControl);
+  if (!hits.length) {{
+    hits = Array.from(document.querySelectorAll('span, div, button')).filter(el => {{
+      // Never revive dead/read-only controls inside 2027 permission containers
+      if (el.closest?.('flow-permission-actions, flow-permission-message')) return false;
+      if (el.tagName !== 'BUTTON' && el.children && el.children.length > 0) return false;
+      if (!isVisible(el)) return false;
+      const ctrl = el.closest?.('button, [role="radio"], [role="button"], .option-row');
+      if (isDead(el) || (ctrl && isDead(ctrl))) return false;
+      return labels.includes(controlLabel(el));
+    }});
+  }}
+"""
+
+_FIND_LIVE_APPROVE = f"""() => {{
+{_LIVE_APPROVE_COLLECT_JS}
   return hits.length;
 }}"""
 
 _CARD_TEXT = f"""() => {{
-  const labels = {_APPROVE_LABELS_JS};
   const hasCost = t => t.includes('点数') || /\\bcredits?\\b/i.test(t);
   const hasDur = t => t.includes('秒') || /\\b\\d+\\s*(?:-?\\s*(?:seconds?|secs?)|s)\\b/i.test(t);
-  const els = Array.from(document.querySelectorAll('span, div, button'));
-  const hits = els.filter(e => labels.includes((e.innerText || '').trim().toLowerCase())
-    && !(e.className || '').toString().includes('dimmed'));
+{_LIVE_APPROVE_COLLECT_JS}
   if (!hits.length) return '';
   const hit = hits[hits.length - 1];
-  const row = hit.closest('.agent-row, flow-chat-bubble, .agent-bubble, .agent-message-content');
+  const header = hit.closest('flow-agent-response-header');
+  if (header && hasCost(header.innerText || '')) return header.innerText;
+  const row = hit.closest(
+    '.reply-segment-group, .agent-reply, .agent-block, .agent-row, flow-chat-bubble, .agent-bubble, .agent-message-content'
+  );
   if (row && hasCost(row.innerText || '')) return row.innerText;
+  const perm = hit.closest('flow-permission-message');
+  if (perm && hasCost(perm.innerText || '')) return perm.innerText;
   let e = hit;
   let best = '';
   let bestFull = '';
   for (let i = 0; i < 8 && e; i++) {{
-    if (e.classList && e.classList.contains('messages-list')) break;
+    const tag = (e.tagName || '').toLowerCase();
+    if (
+      tag === 'flow-prompt-box'
+      || tag === 'flow-creative-agent-prompt-box'
+      || tag === 'flow-base-prompt-box'
+      || tag === 'body'
+      || (e.classList && e.classList.contains('messages-list'))
+    ) break;
     const t = (e.innerText || '');
     if (hasCost(t)) {{
       if (t.length > best.length) best = t;
@@ -318,6 +428,106 @@ class AgentUI:
         """Verify once per project that agent confirmation before generation is ON."""
         if self.project_id in _CONFIRMED_PROJECTS:
             return
+        # 2027 agent-centric UI: settings popover inside flow-base-prompt-box (fail-closed)
+        agent_settings = await self._first_visible(page.locator(AGENT_SETTINGS_BUTTON_SELECTOR))
+        if agent_settings is not None:
+            async def _find_confirm_always_radio():
+                radios = page.locator(
+                    ".cdk-overlay-container button[role='radio'], "
+                    ".cdk-overlay-container [role='radio']"
+                )
+                for i in range(await radios.count()):
+                    cand = radios.nth(i)
+                    try:
+                        if hasattr(cand, "is_visible") and not await cand.is_visible():
+                            continue
+                        txt = (await cand.inner_text() or "").strip()
+                        aria = (await cand.get_attribute("aria-label") or "").strip()
+                        combined = f"{txt} {aria}"
+                        if any(lbl.lower() in combined.lower() for lbl in CONFIRM_ALWAYS_LABELS):
+                            return cand
+                    except Exception:
+                        continue
+                return None
+
+            async def _is_radio_checked(radio) -> bool:
+                aria_checked = await radio.get_attribute("aria-checked")
+                if aria_checked is not None:
+                    val = aria_checked.strip().lower()
+                    if val == "true":
+                        return True
+                    if val == "false":
+                        return False
+                checked_attr = await radio.get_attribute("checked")
+                if checked_attr is not None and checked_attr.strip().lower() != "false":
+                    return True
+                if hasattr(radio, "is_checked"):
+                    try:
+                        if await radio.is_checked():
+                            return True
+                    except Exception:
+                        pass
+                cls = (await radio.get_attribute("class") or "").lower()
+                if any(
+                    tok in cls.split()
+                    for tok in ("selected", "checked", "mat-button-toggle-checked", "mdc-radio--selected")
+                ):
+                    return True
+                if hasattr(radio, "evaluate"):
+                    try:
+                        res = await radio.evaluate(
+                            "el => Boolean(el.checked || el.getAttribute?.('aria-checked') === 'true' "
+                            "|| el.closest?.('mat-button-toggle.mat-button-toggle-checked'))"
+                        )
+                        if res is True:
+                            return True
+                    except Exception:
+                        pass
+                return False
+
+            try:
+                await agent_settings.click(timeout=5000)
+                target_radio = await self._wait_until(
+                    _find_confirm_always_radio,
+                    timeout_s=5.0,
+                    poll_s=0.2,
+                )
+                if target_radio is None:
+                    raise GenerationError(
+                        "Failed to verify 'Always confirm before generation': "
+                        "confirmation radio did not appear in settings popover"
+                    )
+                if not await _is_radio_checked(target_radio):
+                    await target_radio.click(timeout=5000)
+
+                    async def _verify_checked() -> bool:
+                        cur = await _find_confirm_always_radio()
+                        return await _is_radio_checked(cur if cur is not None else target_radio)
+
+                    confirmed = await self._wait_until(
+                        _verify_checked,
+                        timeout_s=3.0,
+                        poll_s=0.15,
+                    )
+                    if not confirmed:
+                        raise GenerationError(
+                            "Failed to verify 'Always confirm before generation': "
+                            "target radio remained unchecked after click"
+                        )
+                _CONFIRMED_PROJECTS.add(self.project_id)
+                return
+            except GenerationError:
+                raise
+            except Exception as exc:
+                raise GenerationError(
+                    f"Failed to verify 'Always confirm before generation' setting: {exc}"
+                ) from exc
+            finally:
+                try:
+                    await self._close_overlays(page)
+                except Exception as close_exc:
+                    log.debug("Closing settings popover overlays failed: %s", close_exc)
+
         try:
             tune = page.locator(
                 build_aria_selector("button", SETTINGS_ARIA_LABELS, suffix=":has-text('tune')")
@@ -650,15 +860,87 @@ class AgentUI:
             return await self.upload_media(page, rpc, media_or_path)
         return await self.attach_media(page, pm, media_or_path)
 
-    async def _submit(self, page, box, text: str):
+    async def _chips_ready(self, page) -> bool:
+        return await page.locator(PROMPT_BOX_BUSY_CHIP_SELECTOR).count() == 0
+
+    @staticmethod
+    async def _read_editor_text(box) -> str:
         try:
-            await box.click(timeout=8000)
+            val = await box.evaluate(
+                "e => (typeof e.value === 'string' ? e.value : (e.innerText || e.textContent || ''))"
+            )
+            return (val or "").strip()
         except Exception:
-            await box.evaluate("e => e.focus()")
-        await asyncio.sleep(0.5)
-        await page.keyboard.type(text, delay=25)
-        await asyncio.sleep(0.5)
-        await page.locator("button:has-text('arrow_forward')").last.click(timeout=15_000)
+            try:
+                return ((await box.inner_text()) or "").strip()
+            except Exception:
+                return ""
+
+    async def _find_enabled_submit_button(self, page):
+        loc = page.locator(PROMPT_BOX_SUBMIT_SELECTOR)
+        count = await loc.count()
+        for i in range(count - 1, -1, -1):
+            el = loc.nth(i)
+            try:
+                if not await el.is_visible():
+                    continue
+                if hasattr(el, "is_enabled") and not await el.is_enabled():
+                    continue
+                if (await el.get_attribute("aria-disabled") or "").lower() == "true":
+                    continue
+                cls = (await el.get_attribute("class") or "")
+                if "mat-mdc-button-disabled" in cls:
+                    continue
+                return el
+            except Exception:
+                continue
+        return None
+
+    async def _submit(self, page, box, text: str):
+        await self._close_overlays(page)
+        await self._wait_until(
+            lambda: self._chips_ready(page),
+            timeout_s=10.0,
+            poll_s=0.2,
+        )
+        target_box = box or await self._find_box(page)
+        if target_box is None:
+            raise GenerationError("Prompt editor not found in flow-base-prompt-box")
+
+        # Normalize newlines so ProseMirror never interprets Enter as a premature submit.
+        clean_text = re.sub(r"[\r\n]+", " ", text or "").strip()
+        if not clean_text:
+            raise GenerationError("Prompt text is empty")
+
+        async def _focus_and_insert() -> str:
+            try:
+                await target_box.click(timeout=8000)
+            except Exception:
+                await target_box.evaluate("e => e.focus()")
+            await asyncio.sleep(0.2)
+            if hasattr(page.keyboard, "insert_text"):
+                await page.keyboard.insert_text(clean_text)
+            else:
+                await page.keyboard.type(clean_text, delay=25)
+            await asyncio.sleep(0.2)
+            return await self._read_editor_text(target_box)
+
+        written = await _focus_and_insert()
+        if not written:
+            written = await _focus_and_insert()
+        if not written:
+            raise GenerationError("Prompt editor remained empty after text insertion")
+
+        submit_btn = await self._wait_until(
+            lambda: self._find_enabled_submit_button(page),
+            timeout_s=10.0,
+            poll_s=0.2,
+        )
+        if submit_btn is None:
+            raise GenerationError(
+                "Submit button in flow-base-prompt-box remained disabled after inserting prompt"
+            )
+        await submit_btn.click(timeout=15_000)
 
     async def _click_retry_once(self, page) -> bool:
         for label in RETRY_LABELS:
@@ -674,28 +956,45 @@ class AgentUI:
         return False
 
     async def _wait_card(self, page, timeout_s: float) -> Optional[str]:
-        """Wait for a live confirmation card; retry a failed turn once."""
-        deadline = asyncio.get_event_loop().time() + timeout_s
+        """Wait for a live confirmation card; expand compact card or open chat if needed."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
         retried = False
+        opened_conversation = False
         idle_ticks = 0
-        stop_sel = (
-            build_aria_selector("button", STOP_ARIA_LABELS, prefix="flow-base-prompt-box ")
-            + ", flow-base-prompt-box button:has-text('stop')"
-        )
-        while asyncio.get_event_loop().time() < deadline:
+        while loop.time() < deadline:
             await asyncio.sleep(4)
             try:
                 if await page.evaluate(_FIND_LIVE_APPROVE):
                     await asyncio.sleep(1.5)
                     return await page.evaluate(_CARD_TEXT)
+                # 2027 compact card hides <flow-permission-actions> while collapsed
+                # even though stop-icon-button remains visible; expand it before polling further.
+                expand_btn = await self._first_visible(page.locator(CARD_EXPAND_BUTTON_SELECTOR))
+                if expand_btn is not None:
+                    await expand_btn.click(timeout=5000)
+                    await asyncio.sleep(0.5)
+                    if await page.evaluate(_FIND_LIVE_APPROVE):
+                        await asyncio.sleep(1.0)
+                        return await page.evaluate(_CARD_TEXT)
                 if not retried and await page.evaluate(_HAS_ERROR):
                     if await self._click_retry_once(page):
                         retried = True
                         idle_ticks = 0
                         continue
-                busy = await page.locator(stop_sel).count()
+                busy = await self._first_visible(page.locator(STOP_BUTTON_SELECTOR)) is not None
                 if not busy:
                     idle_ticks += 1
+                    if idle_ticks >= 2 and not opened_conversation:
+                        open_conv = await self._first_visible(
+                            page.locator(OPEN_CONVERSATION_TRIGGER_SELECTOR)
+                        )
+                        if open_conv is not None:
+                            await open_conv.click(timeout=5000)
+                            opened_conversation = True
+                            idle_ticks = 0
+                            await asyncio.sleep(1.5)
+                            continue
                     if idle_ticks >= 3:
                         return None
                 else:
@@ -704,19 +1003,98 @@ class AgentUI:
                 continue
         return None
 
+    @staticmethod
+    def _normalize_control_label(text: str) -> str:
+        lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+        filtered = [line for line in lines if line.lower() not in ("check", "close", "done")]
+        return " ".join(filtered or lines).strip()
+
+    @staticmethod
+    async def _is_live_approve_node(el, *, exclude_permission_containers: bool = False) -> bool:
+        if not await el.is_visible():
+            return False
+        if hasattr(el, "is_enabled"):
+            try:
+                if not await el.is_enabled():
+                    return False
+            except Exception:
+                pass
+        try:
+            perm_check = (
+                " || Boolean(e.closest?.('flow-permission-actions, flow-permission-message'))"
+                if exclude_permission_containers
+                else ""
+            )
+            dead = await el.evaluate(
+                f"""e => {{
+                  const check = n => {{
+                    if (!n) return false;
+                    const cls = (n.className || '').toString();
+                    return cls.includes('dimmed') || cls.includes('read-only')
+                      || cls.includes('mat-mdc-button-disabled')
+                      || n.disabled === true
+                      || n.getAttribute?.('aria-disabled') === 'true';
+                  }};
+                  const ctrl = e.closest?.('button, [role="radio"], [role="button"], .option-row');
+                  return check(e) || check(ctrl){perm_check};
+                }}"""
+            )
+            if isinstance(dead, str):
+                if any(tok in dead for tok in ("dimmed", "read-only", "mat-mdc-button-disabled")):
+                    return False
+            elif dead:
+                return False
+        except Exception:
+            pass
+        return True
+
+    async def _read_control_label(self, el) -> str:
+        aria = (await el.get_attribute("aria-label") or "").strip()
+        if matches_any_label(aria, APPROVE_LABELS, exact=True):
+            return aria
+        raw = ""
+        if hasattr(el, "evaluate"):
+            try:
+                res = await el.evaluate(_EXTRACT_CONTROL_LABEL_JS)
+                if isinstance(res, str):
+                    raw = res
+            except Exception:
+                raw = ""
+        if not raw:
+            try:
+                raw = await el.inner_text()
+            except Exception:
+                raw = ""
+        return self._normalize_control_label(raw)
+
     async def _approve(self, page) -> bool:
-        """Real-input click on the live card's approve label (never DOM click)."""
+        """Real-input click on the live card's approve control (never DOM click)."""
+        if hasattr(page, "locator"):
+            for sel in ("flow-permission-actions button", "flow-permission-message [role='radio']"):
+                loc = page.locator(sel)
+                count = await loc.count()
+                for i in range(count - 1, -1, -1):
+                    el = loc.nth(i)
+                    try:
+                        if not await self._is_live_approve_node(el):
+                            continue
+                        label = await self._read_control_label(el)
+                        if matches_any_label(label, APPROVE_LABELS, exact=True):
+                            await el.click(timeout=8000)
+                            return True
+                    except Exception:
+                        continue
+
         for label in APPROVE_LABELS:
             loc = page.get_by_text(label, exact=True)
-            for i in range(await loc.count()):
+            count = await loc.count()
+            for i in range(count - 1, -1, -1):
                 el = loc.nth(i)
                 try:
-                    cls = await el.evaluate("e => (e.className || '').toString()")
-                    if "dimmed" in cls:
+                    if not await self._is_live_approve_node(el, exclude_permission_containers=True):
                         continue
-                    if await el.is_visible():
-                        await el.click(timeout=8000)
-                        return True
+                    await el.click(timeout=8000)
+                    return True
                 except Exception:
                     continue
         return False

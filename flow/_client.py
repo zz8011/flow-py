@@ -323,7 +323,6 @@ class FlowClient:
         cfg = await rpc.get_model_config()
         breaker = getattr(self, "credit_breaker", CreditCircuitBreaker())
         cap = breaker.max_video_credits if max_video_credits is None else max_video_credits
-        verify = _make_cost_verifier(cfg, max_video_credits=cap)
 
         aspect_label = _ASPECT_CN.get((aspect or "landscape").lower(), "16:9 横屏")
         model_display = _VIDEO_MODEL_ALIASES.get(
@@ -366,6 +365,15 @@ class FlowClient:
             clauses.append("时长 4 秒")
 
         text = base.rstrip("。.") + ("。" + "，".join(clauses) if clauses else "")
+        # 2027 compact confirmation cards quote only the credit cost without repeating
+        # model name or duration; bind default_family + expected_duration_s so HTrJv
+        # verification remains fail-closed without false-rejecting valid compact cards.
+        verify = _make_cost_verifier(
+            cfg,
+            expected_duration_s=parse_duration_s(text),
+            default_family=model_display,
+            max_video_credits=cap,
+        )
 
         jobs: list[VideoJob] = []
         for _ in range(max(1, count)):
