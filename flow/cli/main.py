@@ -907,10 +907,11 @@ def upscale(
     media_id, workflow, resolution, project, wait, output,
     max_upscale_1080p_credits, fallback_source, headless, cdp,
 ):
-    """Upscale a video to higher resolution. FREE (0 credits)!
+    """Upscale a video to higher resolution (1080p FREE; 4K paid).
 
-    Clicks the Download button then the '1080p Upscaled' option.
-    Uses model: veo_3_1_upsampler_1080p (cost=0).
+    Clicks the Download button then '1080p Upscaled' (veo_3_1_upsampler_1080p,
+    cost=0) or '4K Upscaled' (veo_3_1_upsampler_4k, paid — verified against
+    official HTrJv quote before clicking).
 
     Example:\n
         flow upscale abc123 -w wf456\n
@@ -922,7 +923,8 @@ def upscale(
             max_upscale_1080p_credits=max_upscale_1080p_credits,
         )
         try:
-            click.echo(f"⬆️  Upscaling {media_id[:16]} to {resolution} (FREE)...")
+            cost_note = "(FREE)" if resolution == "1080p" else "(paid — verifying credit quote)"
+            click.echo(f"⬆️  Upscaling {media_id[:16]} to {resolution} {cost_note}...")
             job = await client.upscale_video(media_id, workflow, resolution)
             click.echo(f"✅ Submitted → {job.media_name[:20]}")
             if wait:
