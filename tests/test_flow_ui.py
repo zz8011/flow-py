@@ -12,13 +12,16 @@ from flow._client import FlowClient, _make_cost_verifier, verify_upscale_menu_co
 from flow._exceptions import GenerationError
 from flow._flow_ui import (
     _CARD_TEXT,
+    _EXTRACT_CONTROL_LABEL_JS,
     _FIND_LIVE_APPROVE,
     _HAS_ERROR,
+    _LIVE_APPROVE_COLLECT_JS,
     ADD_MEDIA_ARIA_LABELS,
     ADD_TO_PROMPT_LABELS,
     APPROVE_LABELS,
     CONFIRM_ALWAYS_LABELS,
     DOWNLOAD_MEDIA_ARIA_LABELS,
+    PROMPT_BOX_SUBMIT_SELECTOR,
     UPSCALE_LABELS,
     UPLOAD_MEDIA_LABELS,
     AgentUI,
@@ -1134,6 +1137,8 @@ class _SubmitNode:
         text: str = "",
         on_click=None,
         get_text=None,
+        evaluate_label=None,
+        in_permission_container: bool = False,
     ):
         self.visible = visible
         self.enabled = enabled
@@ -1141,7 +1146,10 @@ class _SubmitNode:
         self.text = text
         self.on_click = on_click
         self._get_text = get_text
+        self._evaluate_label = evaluate_label
+        self.in_permission_container = in_permission_container
         self.clicks = 0
+        self.click_attempts = 0
 
     async def is_visible(self) -> bool:
         return self.visible
@@ -1158,11 +1166,16 @@ class _SubmitNode:
     async def evaluate(self, script: str):
         if "focus" in script:
             return None
+        if "cloneNode" in script and self._evaluate_label is not None:
+            return self._evaluate_label()
         if "value" in script or "innerText" in script or "textContent" in script:
             return self._get_text() if self._get_text else self.text
+        if "flow-permission-actions" in script and self.in_permission_container:
+            return True
         return self.attrs.get("class", "")
 
     async def click(self, **kwargs):
+        self.click_attempts += 1
         if not await self.is_enabled():
             raise TimeoutError("Locator.click: Timeout 15000ms exceeded — element is disabled")
         self.clicks += 1
@@ -1180,11 +1193,17 @@ class _FakeSubmitKeyboard:
         self._page.pressed_keys.append(key)
 
     async def insert_text(self, text: str):
+        self._page.inserted_while_chip_busy.append(
+            self._page.sleep_ticks < self._page.busy_chip_ticks
+        )
         self._page.insert_text_calls.append(text)
         if self._page.editor_focused and self._page.accept_text:
             self._page.editor_text += text
 
     async def type(self, text: str, delay: int = 0):
+        self._page.inserted_while_chip_busy.append(
+            self._page.sleep_ticks < self._page.busy_chip_ticks
+        )
         self._page.type_calls.append(text)
         # Simulate Flow ProseMirror submitting & clearing editor if raw newline hits Enter
         if "\n" in text:
@@ -1214,6 +1233,7 @@ class _FakeSubmitPage:
         self.sleep_ticks = 0
         self.pressed_keys: list[str] = []
         self.insert_text_calls: list[str] = []
+        self.inserted_while_chip_busy: list[bool] = []
         self.type_calls: list[str] = []
         self.scoped_submit_clicks = 0
         self.unrelated_arrow_clicks = 0
@@ -1258,14 +1278,14 @@ class _FakeSubmitPage:
             on_click=_on_click,
         )
 
-    def _make_unrelated_disabled_arrow(self) -> _SubmitNode:
+    def _make_unrelated_enabled_decoy_arrow(self) -> _SubmitNode:
         def _on_click(**_kw):
             self.unrelated_arrow_clicks += 1
 
         return _SubmitNode(
             visible=True,
-            enabled=False,
-            attrs={"aria-label": "视频默认设置", "class": "video-defaults-row mat-mdc-button-disabled"},
+            enabled=True,
+            attrs={"aria-label": "视频默认设置", "class": "video-defaults-row"},
             text="arrow_forward",
             on_click=_on_click,
         )
@@ -1280,15 +1300,16 @@ class _FakeSubmitPage:
                 if self.sleep_ticks < self.busy_chip_ticks:
                     return [_SubmitNode(visible=True, attrs={"aria-busy": "true"})]
                 return []
-            if "flow-base-prompt-box" in selector and (
+            is_submit_sel = (
                 "generate-icon-button" in selector
                 or "开始生成" in selector
                 or "arrow_forward" in selector
-            ):
+            )
+            if "flow-base-prompt-box" in selector and is_submit_sel:
                 return [self._make_scoped_submit()]
-            # Global unscoped arrow_forward puts an unrelated disabled button LAST!
-            if selector == "button:has-text('arrow_forward')":
-                return [self._make_scoped_submit(), self._make_unrelated_disabled_arrow()]
+            # Unscoped submit selector hits an enabled out-of-box decoy arrow_forward LAST!
+            if is_submit_sel:
+                return [self._make_scoped_submit(), self._make_unrelated_enabled_decoy_arrow()]
             if "ProseMirror" in selector or "contenteditable" in selector or "textbox" in selector:
                 return [self._make_editor()]
             return []
@@ -1298,9 +1319,12 @@ class _FakeSubmitPage:
 
 @pytest.mark.asyncio
 async def test_submit_inserts_chinese_multiline_waits_for_chip_and_clicks_scoped_button(monkeypatch):
-    """Negative test: global disabled arrow_forward + busy chip + CJK multiline must not timeout _submit."""
-    page = _FakeSubmitPage(busy_chip_ticks=2, enable_after_ticks=3)
+    """Negative test: enabled unscoped arrow_forward decoy + busy chip + CJK multiline + delayed enable."""
+    # busy_chip_ticks=2 + 2 insert sleeps = 4; enable_after_ticks=6 forces genuine enabled polling.
+    page = _FakeSubmitPage(busy_chip_ticks=2, enable_after_ticks=6)
     monkeypatch.setattr("flow._flow_ui.asyncio.sleep", AsyncMock(side_effect=page.advance_sleep))
+
+    assert all(part.strip().startswith("flow-base-prompt-box ") for part in PROMPT_BOX_SUBMIT_SELECTOR.split(","))
 
     ui = AgentUI(browser_manager=None, project_id="proj-1")
     box = await ui._find_box(page)
@@ -1309,6 +1333,8 @@ async def test_submit_inserts_chinese_multiline_waits_for_chip_and_clicks_scoped
     assert page.scoped_submit_clicks == 1
     assert page.unrelated_arrow_clicks == 0
     assert len(page.insert_text_calls) == 1
+    assert page.inserted_while_chip_busy == [False]
+    assert page.sleep_ticks >= 6
     assert "\n" not in page.insert_text_calls[0]
     assert "江豚跃出鄱阳湖水面" in page.editor_text
 
@@ -1443,13 +1469,17 @@ async def test_wait_card_opens_conversation_when_card_not_in_compact_view(monkey
 
 
 def test_js_probes_cover_2027_permission_actions_and_ignore_readonly_history():
-    """Structural check: JS probes recognize 2027 permission containers and exclude read-only/aria-disabled cards."""
+    """Structural check: JS probes recognize 2027 permission containers, strip inline icons, and exclude dead cards."""
     assert "flow-permission-actions" in _FIND_LIVE_APPROVE
     assert "flow-permission-message" in _FIND_LIVE_APPROVE
     assert "read-only" in _FIND_LIVE_APPROVE
     assert "aria-disabled" in _FIND_LIVE_APPROVE
     # Fallback must never revive dead/read-only cards inside 2027 permission containers
     assert "closest?.('flow-permission-actions, flow-permission-message')" in _FIND_LIVE_APPROVE
+    # Shared label extractor strips mat-icon/svg even when nested inside .mdc-button__label
+    assert "cloneNode" in _LIVE_APPROVE_COLLECT_JS and "cloneNode" in _EXTRACT_CONTROL_LABEL_JS
+    assert "mat-icon, .mat-icon, svg" in _LIVE_APPROVE_COLLECT_JS
+    assert "readClean(inner)" in _LIVE_APPROVE_COLLECT_JS
     assert "flow-agent-response-header" in _CARD_TEXT
     assert "flow-permission-message" in _CARD_TEXT
     assert "flow-prompt-box" in _CARD_TEXT
@@ -1481,7 +1511,8 @@ async def test_approve_prefers_2027_permission_actions_and_ignores_always_approv
         def locator(self, selector: str):
             def resolve():
                 if "flow-permission-actions" in selector:
-                    return [always_btn, live_btn]
+                    # live_btn first so reverse scan hits always_btn first (kills exact=False M3b)
+                    return [live_btn, always_btn]
                 if "flow-permission-message" in selector:
                     return [dead_radio]
                 return []
@@ -1497,6 +1528,259 @@ async def test_approve_prefers_2027_permission_actions_and_ignores_always_approv
     assert dead_radio.clicks == 0
     assert always_btn.clicks == 0
     assert live_btn.clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_approve_rejects_disabled_radio_without_readonly_class():
+    """Negative test (kills M3a): _approve returns False and never attempts click when only disabled radio exists."""
+    dead_radio = _SubmitNode(
+        visible=True,
+        enabled=False,
+        attrs={"role": "radio", "class": "option-row", "aria-label": "批准"},
+        text="check\n批准",
+    )
+
+    class _DeadRadioOnlyPage:
+        def locator(self, selector: str):
+            def resolve():
+                if "flow-permission-message" in selector:
+                    return [dead_radio]
+                return []
+
+            return _DynamicLocator(resolve)
+
+        def get_by_text(self, _text: str, exact: bool = True):
+            return _DynamicLocator(lambda: [])
+
+    ui = AgentUI(browser_manager=None, project_id="proj-1")
+    ok = await ui._approve(_DeadRadioOnlyPage())
+    assert ok is False
+    assert dead_radio.click_attempts == 0
+
+
+@pytest.mark.asyncio
+async def test_approve_extracts_inline_mat_icon_label_and_ignores_front_text_distractor():
+    """Regression test (P1-1): inline <mat-icon>check</mat-icon>批准 must match primary control, not front text."""
+    front_text = _SubmitNode(
+        visible=True,
+        enabled=True,
+        attrs={"class": "prompt-echo"},
+        text="批准",
+    )
+    # In real Chromium, <button><mat-icon>check</mat-icon><span class="mdc-button__label">批准</span></button>
+    # has inner_text == "check批准" (no newline), while DOM cloneNode stripping mat-icon extracts "批准".
+    live_inline_btn = _SubmitNode(
+        visible=True,
+        enabled=True,
+        attrs={"class": "mdc-button flow-button-primary"},
+        text="check批准",
+        evaluate_label=lambda: "批准",
+    )
+
+    class _InlineIconPage:
+        def locator(self, selector: str):
+            def resolve():
+                if "flow-permission-actions" in selector:
+                    return [live_inline_btn]
+                return []
+
+            return _DynamicLocator(resolve)
+
+        def get_by_text(self, text: str, exact: bool = True):
+            if text == "批准":
+                return _DynamicLocator(lambda: [front_text])
+            return _DynamicLocator(lambda: [])
+
+    ui = AgentUI(browser_manager=None, project_id="proj-1")
+    ok = await ui._approve(_InlineIconPage())
+    assert ok is True
+    assert live_inline_btn.clicks == 1
+    assert front_text.clicks == 0
+
+
+@pytest.mark.asyncio
+async def test_approve_fallback_scans_reverse_and_excludes_permission_containers():
+    """Negative test (P1-1): fallback get_by_text scans reverse and never clicks inside permission containers."""
+    front_text = _SubmitNode(visible=True, enabled=True, text="批准")
+    dead_perm_btn = _SubmitNode(
+        visible=True,
+        enabled=True,
+        attrs={"class": "mdc-button"},
+        text="批准",
+        in_permission_container=True,
+    )
+    later_legacy_btn = _SubmitNode(visible=True, enabled=True, text="批准")
+
+    class _FallbackReversePage:
+        def __init__(self, text_nodes):
+            self._text_nodes = text_nodes
+
+        def locator(self, _selector: str):
+            return _DynamicLocator(lambda: [])
+
+        def get_by_text(self, text: str, exact: bool = True):
+            if text == "批准":
+                return _DynamicLocator(lambda: self._text_nodes)
+            return _DynamicLocator(lambda: [])
+
+    ui = AgentUI(browser_manager=None, project_id="proj-1")
+    ok = await ui._approve(_FallbackReversePage([front_text, later_legacy_btn, dead_perm_btn]))
+    assert ok is True
+    assert dead_perm_btn.clicks == 0
+    assert front_text.clicks == 0
+    assert later_legacy_btn.clicks == 1
+
+    # When only dead container node exists in fallback, must fail closed
+    ok_only_perm = await ui._approve(_FallbackReversePage([dead_perm_btn]))
+    assert ok_only_perm is False
+    assert dead_perm_btn.clicks == 0
+
+
+# ── _ensure_confirm_always 2027 fail-closed gate (P1-3 / M5b) ───────────────
+
+
+class _ConfirmKeyboard:
+    def __init__(self, page: "_FakeConfirmAlwaysPage"):
+        self._page = page
+
+    async def press(self, key: str):
+        if key == "Escape":
+            self._page.popover_open = False
+
+
+class _FakeConfirmAlwaysPage:
+    def __init__(
+        self,
+        *,
+        radio_after_ticks: int = 0,
+        initially_checked: bool = False,
+        click_sets_checked: bool = True,
+        checked_after_click_ticks: int = 0,
+        include_always_radio: bool = True,
+        settings_click_error: Exception | None = None,
+        radio_click_error: Exception | None = None,
+    ):
+        self.popover_open = False
+        self.sleep_ticks = 0
+        self.radio_after_ticks = radio_after_ticks
+        self.initially_checked = initially_checked
+        self.click_sets_checked = click_sets_checked
+        self.checked_after_click_ticks = checked_after_click_ticks
+        self.include_always_radio = include_always_radio
+        self.settings_click_error = settings_click_error
+        self.radio_click_error = radio_click_error
+        self.click_tick: int | None = None
+        self.always_clicks = 0
+        self.keyboard = _ConfirmKeyboard(self)
+
+    async def advance_sleep(self, _delay: float = 0.0):
+        self.sleep_ticks += 1
+
+    def _is_checked_now(self) -> bool:
+        if self.initially_checked:
+            return True
+        if not self.click_sets_checked or self.click_tick is None:
+            return False
+        return (self.sleep_ticks - self.click_tick) >= self.checked_after_click_ticks
+
+    def _make_settings_btn(self) -> _SubmitNode:
+        def _on_click(**_kw):
+            if self.settings_click_error is not None:
+                raise self.settings_click_error
+            self.popover_open = True
+
+        return _SubmitNode(
+            visible=True,
+            enabled=True,
+            attrs={"class": "agent-settings-button"},
+            on_click=_on_click,
+        )
+
+    def _make_radios(self) -> list[_SubmitNode]:
+        if not self.popover_open or self.sleep_ticks < self.radio_after_ticks:
+            return []
+        never_radio = _SubmitNode(
+            visible=True,
+            enabled=True,
+            attrs={"role": "radio", "aria-checked": "false"},
+            text="永不\ninfo",
+        )
+        if not self.include_always_radio:
+            return [never_radio]
+
+        def _on_always_click(**_kw):
+            self.always_clicks += 1
+            if self.radio_click_error is not None:
+                raise self.radio_click_error
+            self.click_tick = self.sleep_ticks
+
+        always_radio = _SubmitNode(
+            visible=True,
+            enabled=True,
+            attrs={"role": "radio", "aria-checked": "true" if self._is_checked_now() else "false"},
+            text="始终\ninfo",
+            on_click=_on_always_click,
+        )
+        return [always_radio, never_radio]
+
+    def locator(self, selector: str):
+        def resolve():
+            if "glue-cookie-notification-bar" in selector or ".mobile-overlay" in selector:
+                return []
+            if "agent-settings-button" in selector:
+                return [self._make_settings_btn()]
+            if ".cdk-overlay-backdrop" in selector:
+                return [_SubmitNode(visible=True)] if self.popover_open else []
+            if "role='radio'" in selector and ".cdk-overlay-container" in selector:
+                return self._make_radios()
+            return []
+
+        return _DynamicLocator(resolve)
+
+
+@pytest.mark.asyncio
+async def test_ensure_confirm_always_2027_waits_clicks_verifies_and_caches(monkeypatch):
+    """Positive test (P1-3): delayed radio (>0.8s) is awaited, clicked, verified checked, then cached."""
+    confirmed: set[str] = set()
+    monkeypatch.setattr("flow._flow_ui._CONFIRMED_PROJECTS", confirmed)
+    page = _FakeConfirmAlwaysPage(
+        radio_after_ticks=6,
+        initially_checked=False,
+        click_sets_checked=True,
+        checked_after_click_ticks=1,
+    )
+    monkeypatch.setattr("flow._flow_ui.asyncio.sleep", AsyncMock(side_effect=page.advance_sleep))
+
+    ui = AgentUI(browser_manager=None, project_id="proj-confirm-ok")
+    await ui._ensure_confirm_always(page)
+
+    assert page.always_clicks == 1
+    assert "proj-confirm-ok" in confirmed
+    assert page.popover_open is False
+
+
+@pytest.mark.asyncio
+async def test_ensure_confirm_always_2027_fails_closed_without_caching(monkeypatch):
+    """Negative test (kills M5b): timeout, missing radio, click error, or unchecked state must raise and never cache."""
+    confirmed: set[str] = set()
+    monkeypatch.setattr("flow._flow_ui._CONFIRMED_PROJECTS", confirmed)
+
+    cases = [
+        ("timeout", _FakeConfirmAlwaysPage(radio_after_ticks=999)),
+        ("missing_always", _FakeConfirmAlwaysPage(include_always_radio=False)),
+        ("click_error", _FakeConfirmAlwaysPage(radio_click_error=RuntimeError("click blocked"))),
+        ("stays_unchecked", _FakeConfirmAlwaysPage(initially_checked=False, click_sets_checked=False)),
+        ("settings_error", _FakeConfirmAlwaysPage(settings_click_error=RuntimeError("popover open failed"))),
+    ]
+
+    for name, page in cases:
+        monkeypatch.setattr("flow._flow_ui.asyncio.sleep", AsyncMock(side_effect=page.advance_sleep))
+        pid = f"proj-fail-{name}"
+        ui = AgentUI(browser_manager=None, project_id=pid)
+        with pytest.raises(GenerationError):
+            await ui._ensure_confirm_always(page)
+        assert pid not in confirmed, f"{name} must not cache project_id"
+        assert page.popover_open is False, f"{name} must close overlays on failure"
 
 
 @pytest.mark.asyncio

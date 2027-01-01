@@ -191,12 +191,43 @@ async def _locate_first_by_text(page, labels: Sequence[str], *, exact: bool = Tr
 _APPROVE_LABELS_JS = json.dumps([s.lower() for s in APPROVE_LABELS], ensure_ascii=False)
 _ERROR_TEXTS_JS = json.dumps([s.lower() for s in ERROR_TEXTS], ensure_ascii=False)
 
+# Shared JS label extractor for 2027 buttons/radios: clones the inner label
+# (or control root) and strips inline mat-icon / .mat-icon / svg elements so
+# `<button><mat-icon>check</mat-icon><span class="mdc-button__label">批准</span></button>`
+# yields "批准" instead of "check批准".
+_EXTRACT_CONTROL_LABEL_BODY_JS = """
+  const extractControlText = el => {
+    if (!el) return '';
+    const normSpace = s => (s || '').replace(/\\s+/g, ' ').trim();
+    const readClean = node => {
+      const clone = node?.cloneNode ? node.cloneNode(true) : null;
+      if (clone) {
+        clone.querySelectorAll?.('mat-icon, .mat-icon, svg').forEach(n => n.remove());
+        return normSpace(clone.innerText || clone.textContent);
+      }
+      return normSpace(node?.innerText || node?.textContent);
+    };
+    const inner = el.querySelector?.(':scope > .mdc-button__label, :scope > .option-label');
+    if (inner) {
+      const innerText = readClean(inner);
+      if (innerText) return innerText;
+    }
+    return readClean(el);
+  };
+"""
+
+_EXTRACT_CONTROL_LABEL_JS = f"""el => {{
+{_EXTRACT_CONTROL_LABEL_BODY_JS}
+  return extractControlText(el);
+}}"""
+
 # Shared JS matcher for 2027 compact cards (flow-permission-actions), full chat
 # cards (flow-permission-message), and legacy side-panel controls; rejects
 # dimmed, read-only, disabled, and aria-disabled historical controls.
 _LIVE_APPROVE_COLLECT_JS = f"""
   const labels = {_APPROVE_LABELS_JS};
   const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+{_EXTRACT_CONTROL_LABEL_BODY_JS}
   const isDead = el => {{
     if (!el) return true;
     const cls = (el.className || '').toString();
@@ -214,11 +245,7 @@ _LIVE_APPROVE_COLLECT_JS = f"""
   const controlLabel = el => {{
     const aria = norm(el.getAttribute?.('aria-label'));
     if (labels.includes(aria)) return aria;
-    const inner = el.querySelector?.(':scope > .mdc-button__label, :scope > .option-label');
-    if (inner) return norm(inner.innerText || inner.textContent);
-    const clone = el.cloneNode(true);
-    clone.querySelectorAll?.('mat-icon, .mat-icon, svg').forEach(n => n.remove());
-    return norm(clone.innerText || clone.textContent);
+    return norm(extractControlText(el));
   }};
   const isLiveControl = el => {{
     if (!el || !isVisible(el)) return false;
@@ -237,7 +264,7 @@ _LIVE_APPROVE_COLLECT_JS = f"""
       if (!isVisible(el)) return false;
       const ctrl = el.closest?.('button, [role="radio"], [role="button"], .option-row');
       if (isDead(el) || (ctrl && isDead(ctrl))) return false;
-      return labels.includes(norm(el.innerText || el.textContent));
+      return labels.includes(controlLabel(el));
     }});
   }}
 """
@@ -401,28 +428,107 @@ class AgentUI:
         """Verify once per project that agent confirmation before generation is ON."""
         if self.project_id in _CONFIRMED_PROJECTS:
             return
-        try:
-            # 2027 agent-centric UI: settings popover inside flow-base-prompt-box
-            agent_settings = await self._first_visible(page.locator(AGENT_SETTINGS_BUTTON_SELECTOR))
-            if agent_settings is not None:
-                await agent_settings.click(timeout=5000)
-                await asyncio.sleep(0.8)
-                radios = page.locator(".cdk-overlay-container button[role='radio']")
+        # 2027 agent-centric UI: settings popover inside flow-base-prompt-box (fail-closed)
+        agent_settings = await self._first_visible(page.locator(AGENT_SETTINGS_BUTTON_SELECTOR))
+        if agent_settings is not None:
+            async def _find_confirm_always_radio():
+                radios = page.locator(
+                    ".cdk-overlay-container button[role='radio'], "
+                    ".cdk-overlay-container [role='radio']"
+                )
                 for i in range(await radios.count()):
                     cand = radios.nth(i)
                     try:
+                        if hasattr(cand, "is_visible") and not await cand.is_visible():
+                            continue
                         txt = (await cand.inner_text() or "").strip()
-                        if any(lbl.lower() in txt.lower() for lbl in CONFIRM_ALWAYS_LABELS):
-                            if (await cand.get_attribute("aria-checked") or "").lower() != "true":
-                                await cand.click(timeout=5000)
-                                await asyncio.sleep(0.5)
-                            break
+                        aria = (await cand.get_attribute("aria-label") or "").strip()
+                        combined = f"{txt} {aria}"
+                        if any(lbl.lower() in combined.lower() for lbl in CONFIRM_ALWAYS_LABELS):
+                            return cand
                     except Exception:
                         continue
-                await self._close_overlays(page)
+                return None
+
+            async def _is_radio_checked(radio) -> bool:
+                aria_checked = await radio.get_attribute("aria-checked")
+                if aria_checked is not None:
+                    val = aria_checked.strip().lower()
+                    if val == "true":
+                        return True
+                    if val == "false":
+                        return False
+                checked_attr = await radio.get_attribute("checked")
+                if checked_attr is not None and checked_attr.strip().lower() != "false":
+                    return True
+                if hasattr(radio, "is_checked"):
+                    try:
+                        if await radio.is_checked():
+                            return True
+                    except Exception:
+                        pass
+                cls = (await radio.get_attribute("class") or "").lower()
+                if any(
+                    tok in cls.split()
+                    for tok in ("selected", "checked", "mat-button-toggle-checked", "mdc-radio--selected")
+                ):
+                    return True
+                if hasattr(radio, "evaluate"):
+                    try:
+                        res = await radio.evaluate(
+                            "el => Boolean(el.checked || el.getAttribute?.('aria-checked') === 'true' "
+                            "|| el.closest?.('mat-button-toggle.mat-button-toggle-checked'))"
+                        )
+                        if res is True:
+                            return True
+                    except Exception:
+                        pass
+                return False
+
+            try:
+                await agent_settings.click(timeout=5000)
+                target_radio = await self._wait_until(
+                    _find_confirm_always_radio,
+                    timeout_s=5.0,
+                    poll_s=0.2,
+                )
+                if target_radio is None:
+                    raise GenerationError(
+                        "Failed to verify 'Always confirm before generation': "
+                        "confirmation radio did not appear in settings popover"
+                    )
+                if not await _is_radio_checked(target_radio):
+                    await target_radio.click(timeout=5000)
+
+                    async def _verify_checked() -> bool:
+                        cur = await _find_confirm_always_radio()
+                        return await _is_radio_checked(cur if cur is not None else target_radio)
+
+                    confirmed = await self._wait_until(
+                        _verify_checked,
+                        timeout_s=3.0,
+                        poll_s=0.15,
+                    )
+                    if not confirmed:
+                        raise GenerationError(
+                            "Failed to verify 'Always confirm before generation': "
+                            "target radio remained unchecked after click"
+                        )
                 _CONFIRMED_PROJECTS.add(self.project_id)
                 return
+            except GenerationError:
+                raise
+            except Exception as exc:
+                raise GenerationError(
+                    f"Failed to verify 'Always confirm before generation' setting: {exc}"
+                ) from exc
+            finally:
+                try:
+                    await self._close_overlays(page)
+                except Exception as close_exc:
+                    log.debug("Closing settings popover overlays failed: %s", close_exc)
 
+        try:
             tune = page.locator(
                 build_aria_selector("button", SETTINGS_ARIA_LABELS, suffix=":has-text('tune')")
             ).last
@@ -904,7 +1010,7 @@ class AgentUI:
         return " ".join(filtered or lines).strip()
 
     @staticmethod
-    async def _is_live_approve_node(el) -> bool:
+    async def _is_live_approve_node(el, *, exclude_permission_containers: bool = False) -> bool:
         if not await el.is_visible():
             return False
         if hasattr(el, "is_enabled"):
@@ -914,19 +1020,24 @@ class AgentUI:
             except Exception:
                 pass
         try:
+            perm_check = (
+                " || Boolean(e.closest?.('flow-permission-actions, flow-permission-message'))"
+                if exclude_permission_containers
+                else ""
+            )
             dead = await el.evaluate(
-                """e => {
-                  const check = n => {
+                f"""e => {{
+                  const check = n => {{
                     if (!n) return false;
                     const cls = (n.className || '').toString();
                     return cls.includes('dimmed') || cls.includes('read-only')
                       || cls.includes('mat-mdc-button-disabled')
                       || n.disabled === true
                       || n.getAttribute?.('aria-disabled') === 'true';
-                  };
+                  }};
                   const ctrl = e.closest?.('button, [role="radio"], [role="button"], .option-row');
-                  return check(e) || check(ctrl);
-                }"""
+                  return check(e) || check(ctrl){perm_check};
+                }}"""
             )
             if isinstance(dead, str):
                 if any(tok in dead for tok in ("dimmed", "read-only", "mat-mdc-button-disabled")):
@@ -936,6 +1047,25 @@ class AgentUI:
         except Exception:
             pass
         return True
+
+    async def _read_control_label(self, el) -> str:
+        aria = (await el.get_attribute("aria-label") or "").strip()
+        if matches_any_label(aria, APPROVE_LABELS, exact=True):
+            return aria
+        raw = ""
+        if hasattr(el, "evaluate"):
+            try:
+                res = await el.evaluate(_EXTRACT_CONTROL_LABEL_JS)
+                if isinstance(res, str):
+                    raw = res
+            except Exception:
+                raw = ""
+        if not raw:
+            try:
+                raw = await el.inner_text()
+            except Exception:
+                raw = ""
+        return self._normalize_control_label(raw)
 
     async def _approve(self, page) -> bool:
         """Real-input click on the live card's approve control (never DOM click)."""
@@ -948,10 +1078,7 @@ class AgentUI:
                     try:
                         if not await self._is_live_approve_node(el):
                             continue
-                        aria = (await el.get_attribute("aria-label") or "").strip()
-                        label = aria if matches_any_label(aria, APPROVE_LABELS, exact=True) else (
-                            self._normalize_control_label(await el.inner_text())
-                        )
+                        label = await self._read_control_label(el)
                         if matches_any_label(label, APPROVE_LABELS, exact=True):
                             await el.click(timeout=8000)
                             return True
@@ -960,10 +1087,11 @@ class AgentUI:
 
         for label in APPROVE_LABELS:
             loc = page.get_by_text(label, exact=True)
-            for i in range(await loc.count()):
+            count = await loc.count()
+            for i in range(count - 1, -1, -1):
                 el = loc.nth(i)
                 try:
-                    if not await self._is_live_approve_node(el):
+                    if not await self._is_live_approve_node(el, exclude_permission_containers=True):
                         continue
                     await el.click(timeout=8000)
                     return True
