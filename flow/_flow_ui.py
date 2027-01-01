@@ -42,7 +42,8 @@ APPROVE_LABELS = ("批准", "Approve")
 RETRY_LABELS = ("重试", "Retry", "Try again")
 SAVE_LABELS = ("保存", "Save")
 ADD_TO_PROMPT_LABELS = ("添加到提示", "Add to prompt")
-UPLOAD_MEDIA_LABELS = ("上传媒体", "Upload media", "Upload")
+UPLOAD_MEDIA_LABELS = ("上传媒体", "上传", "Upload media", "Upload")
+UPLOAD_TAB_LABELS = ("全部", "上传的内容", "All", "Uploads", "Uploaded")
 SETTINGS_ARIA_LABELS = ("设置", "Settings")
 BACK_ARIA_LABELS = ("返回", "Back")
 CLEAR_PROMPT_ARIA_LABELS = ("清除提示", "Clear prompt")
@@ -51,6 +52,37 @@ ADD_MEDIA_ARIA_LABELS = (
     "Add media to prompt",
     "Add media",
     "Add ingredients",
+)
+ADD_MEDIA_TRIGGER_FALLBACK = "button.add-menu-trigger"
+ASSET_PICKER_READY_SELECTOR = ", ".join((
+    ".cdk-overlay-container flow-add-menu-popover-content",
+    ".cdk-overlay-container flow-mobile-add-menu",
+    ".cdk-overlay-container .flow-add-menu-dialog-panel",
+    ".cdk-overlay-container button.sidebar-upload-btn",
+    ".cdk-overlay-container button.asset-item",
+    ".cdk-overlay-container input.search-input",
+    ".mobile-overlay button.sidebar-upload-btn",
+))
+BLOCKING_OVERLAY_PANE_SELECTOR = (
+    ".cdk-overlay-pane:has(flow-add-menu-popover-content, flow-mobile-add-menu, "
+    "[role='dialog'], [role='menu'], [role='listbox'], button.sidebar-upload-btn, button.asset-item)"
+)
+COOKIE_BAR_ACCEPT_SELECTOR = (
+    "#glue-cookie-notification-bar-1:not([aria-hidden='true']) "
+    "button.glue-cookie-notification-bar__accept, "
+    ".glue-cookie-notification-bar:not([aria-hidden='true']) "
+    "button.glue-cookie-notification-bar__accept"
+)
+PROMPT_BOX_EDITOR_SELECTORS = (
+    "flow-creative-agent-prompt-box .ProseMirror[contenteditable='true']",
+    "flow-base-prompt-box .ProseMirror[contenteditable='true']",
+    "flow-rich-text-editor [contenteditable='true']",
+    "flow-creative-agent-prompt-box [role='textbox']",
+    "flow-base-prompt-box [role='textbox']",
+    "flow-prompt-box [contenteditable='true']",
+    "textarea",
+    "[contenteditable='true']",
+    "[role='textbox']",
 )
 SEARCH_ASSET_ARIA_LABELS = (
     "搜索资源",
@@ -79,6 +111,12 @@ def build_aria_selector(
         ci_flag = " i" if any(c.isascii() and c.isalpha() for c in label) else ""
         parts.append(f"{prefix}{tag}[aria-label='{escaped}'{ci_flag}]{suffix}")
     return ", ".join(parts)
+
+
+def build_add_media_trigger_selector(*, suffix: str = "") -> str:
+    """Build selector for the prompt-box add-media trigger (bilingual aria-label + class)."""
+    aria_sel = build_aria_selector("button", ADD_MEDIA_ARIA_LABELS, suffix=suffix)
+    return f"{aria_sel}, {ADD_MEDIA_TRIGGER_FALLBACK}{suffix}"
 
 
 def matches_any_label(text: str, labels: Sequence[str], *, exact: bool = True) -> bool:
@@ -177,20 +215,95 @@ class AgentUI:
         self.project_id = project_id
         self.project_url = f"https://flow.google.com/project/{project_id}"
 
+    @staticmethod
+    async def _first_visible(locator):
+        count = await locator.count()
+        for i in range(count):
+            el = locator.nth(i)
+            try:
+                if await el.is_visible():
+                    return el
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
+    async def _last_visible(locator):
+        count = await locator.count()
+        for i in range(count - 1, -1, -1):
+            el = locator.nth(i)
+            try:
+                if await el.is_visible():
+                    return el
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
+    async def _wait_until(check, *, timeout_s: float, poll_s: float = 0.2):
+        """Poll async *check()* until truthy or *timeout_s* elapses."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, timeout_s)
+        max_polls = max(1, int(timeout_s / max(poll_s, 0.01)) + 1)
+        for poll_idx in range(max_polls):
+            result = await check()
+            if result:
+                return result
+            remaining = deadline - loop.time()
+            if remaining <= 0 or poll_idx + 1 >= max_polls:
+                break
+            await asyncio.sleep(min(poll_s, remaining))
+        return await check()
+
+    async def _has_blocking_overlay(self, page) -> bool:
+        """Return True if a backdrop, interactive CDK overlay pane, or expanded add-menu is open."""
+        if await page.locator(".cdk-overlay-backdrop").count() > 0:
+            return True
+        if await self._first_visible(page.locator(BLOCKING_OVERLAY_PANE_SELECTOR)) is not None:
+            return True
+        if await self._first_visible(page.locator(".mobile-overlay")) is not None:
+            return True
+        expanded_sel = build_add_media_trigger_selector(suffix="[aria-expanded='true']")
+        return await page.locator(expanded_sel).count() > 0
+
+    async def _dismiss_cookie_bar(self, page) -> bool:
+        """Dismiss the fixed bottom Google Glue cookie bar if visible (it overlaps the prompt box)."""
+        btn = await self._first_visible(page.locator(COOKIE_BAR_ACCEPT_SELECTOR))
+        if btn is None:
+            return False
+        try:
+            await btn.click(timeout=3000)
+            await asyncio.sleep(0.2)
+            return True
+        except Exception:
+            return False
+
     async def _close_overlays(self, page) -> None:
+        # Dismiss bottom-anchored Google Glue cookie bar first (Escape does not close it).
+        await self._dismiss_cookie_bar(page)
+        # Pressing Escape triggers Angular flow-add-menu.Mm() to close both connected overlays
+        # and MatDialog panels while resetting aria-expanded="false"; backdrop click is a fallback.
         for _ in range(3):
-            if not await page.locator(".cdk-overlay-backdrop").count():
+            if not await self._has_blocking_overlay(page):
                 break
             try:
-                await page.locator(".cdk-overlay-backdrop").last.click(
-                    force=True, position={"x": 5, "y": 5}, timeout=3000
-                )
-            except Exception:
                 await page.keyboard.press("Escape")
-            await asyncio.sleep(0.8)
+            except Exception as exc:
+                log.debug("Escape while closing overlay failed: %s", exc)
+            await asyncio.sleep(0.3)
+            if not await self._has_blocking_overlay(page):
+                break
+            if await page.locator(".cdk-overlay-backdrop").count() > 0:
+                try:
+                    await page.locator(".cdk-overlay-backdrop").last.click(
+                        force=True, position={"x": 5, "y": 5}, timeout=3000
+                    )
+                except Exception as exc:
+                    log.debug("Backdrop fallback click failed: %s", exc)
+                await asyncio.sleep(0.3)
 
     async def _find_box(self, page):
-        for sel in ("textarea", "[contenteditable='true']", "[role='textbox']"):
+        for sel in PROMPT_BOX_EDITOR_SELECTORS:
             loc = page.locator(sel)
             for i in range(await loc.count()):
                 el = loc.nth(i)
@@ -254,32 +367,40 @@ class AgentUI:
         """Open the project page, open the agent panel, start a new chat."""
         await self._close_overlays(page)
         await page.goto(self.project_url, wait_until="domcontentloaded", timeout=30_000)
-        await asyncio.sleep(6)
-        box = await self._find_box(page)
+        # Angular SPA hydration of the agent-centric prompt box can take ~7-9s after domcontentloaded.
+        box = await self._wait_until(lambda: self._find_box(page), timeout_s=15.0, poll_s=0.5)
+        await self._dismiss_cookie_bar(page)
         if box is None:
-            comp = page.locator("button:has-text('edit_square')").first
-            if await comp.count() > 0:
-                await comp.click()
-                await asyncio.sleep(3)
-                box = await self._find_box(page)
+            comp = await self._first_visible(page.locator("button:has-text('edit_square')"))
+            if comp is not None:
+                await comp.click(timeout=5000)
+                box = await self._wait_until(
+                    lambda: self._find_box(page), timeout_s=5.0, poll_s=0.3
+                )
         if box is None:
-            raise GenerationError("Agent panel editor not found on project page")
+            cur_url = getattr(page, "url", "") or ""
+            suffix = f" (url={cur_url})" if cur_url else ""
+            raise GenerationError(f"Agent panel editor not found on project page{suffix}")
         await self._ensure_confirm_always(page)
-        # Fresh conversation (edit_square = new-session in this panel).
-        try:
-            await page.locator("button:has-text('edit_square')").last.click(timeout=5000)
-            await asyncio.sleep(3)
-        except Exception:
-            pass  # already in a fresh session
+        # Legacy side panel uses edit_square for new-session; new agent-centric UI already starts fresh.
+        edit_sq = await self._last_visible(page.locator("button:has-text('edit_square')"))
+        if edit_sq is not None:
+            try:
+                await edit_sq.click(timeout=5000)
+                await asyncio.sleep(1.5)
+            except Exception as exc:
+                log.debug("Legacy edit_square new-session click skipped: %s", exc)
         if await page.locator("flow-ingredient-chip").count() > 0:
-            clear_btn = page.locator(build_aria_selector("button", CLEAR_PROMPT_ARIA_LABELS))
-            if await clear_btn.count() > 0:
+            clear_btn = await self._last_visible(
+                page.locator(build_aria_selector("button", CLEAR_PROMPT_ARIA_LABELS))
+            )
+            if clear_btn is not None:
                 try:
-                    await clear_btn.last.click(timeout=3000)
-                    await asyncio.sleep(1)
-                except Exception:
-                    pass
-        box = await self._find_box(page)
+                    await clear_btn.click(timeout=3000)
+                    await asyncio.sleep(0.5)
+                except Exception as exc:
+                    log.debug("Clear prompt chips click skipped: %s", exc)
+        box = await self._wait_until(lambda: self._find_box(page), timeout_s=5.0, poll_s=0.25)
         if box is None:
             raise GenerationError("Agent editor lost after starting new session")
         return box
@@ -293,12 +414,103 @@ class AgentUI:
                 return True
         return False
 
+    async def _is_asset_picker_open(self, page) -> bool:
+        return await self._first_visible(page.locator(ASSET_PICKER_READY_SELECTOR)) is not None
+
     async def _open_asset_picker(self, page) -> None:
         await self._close_overlays(page)
-        await page.locator(build_aria_selector("button", ADD_MEDIA_ARIA_LABELS)).last.click(
-            timeout=8000
+        trigger_sel = build_add_media_trigger_selector()
+        trigger = await self._wait_until(
+            lambda: self._last_visible(page.locator(trigger_sel)),
+            timeout_s=8.0,
+            poll_s=0.2,
         )
-        await asyncio.sleep(2.0)
+        if trigger is None:
+            raise GenerationError("Add media trigger not found in prompt box")
+        if (await trigger.get_attribute("aria-expanded") or "").lower() == "true":
+            if await self._is_asset_picker_open(page):
+                return
+            await page.keyboard.press("Escape")
+            await asyncio.sleep(0.3)
+        await trigger.click(timeout=8000)
+        opened = await self._wait_until(
+            lambda: self._is_asset_picker_open(page),
+            timeout_s=5.0,
+            poll_s=0.2,
+        )
+        if not opened:
+            await self._close_overlays(page)
+            raise GenerationError("Asset picker did not open after clicking add-media trigger")
+
+    async def _locate_upload_button_once(self, page):
+        """Return a visible upload trigger button inside the open asset picker, or None."""
+        containers = (".cdk-overlay-container", ".mobile-overlay", "[role='dialog']")
+        exclude = ":not([role='tab']):not(.side-nav-list-item):not(.asset-item)"
+        scoped_selectors = [
+            f"{c} button.sidebar-upload-btn" for c in containers
+        ] + [
+            f"{c} button{exclude}:has(mat-icon:text-is('upload'))" for c in containers
+        ]
+        for lbl in UPLOAD_MEDIA_LABELS:
+            escaped = lbl.replace("\\", "\\\\").replace("'", "\\'")
+            for c in containers:
+                scoped_selectors.append(f"{c} button{exclude}:text-is('{escaped}')")
+                scoped_selectors.append(f"{c} button{exclude}:has(:text-is('{escaped}'))")
+        for sel in scoped_selectors:
+            vis = await self._last_visible(page.locator(sel))
+            if vis is not None:
+                return vis
+        return None
+
+    async def _switch_to_uploadable_picker_tab(self, page) -> bool:
+        """Switch away from non-uploadable picker categories (e.g. Style/Character) to All/Uploads."""
+        tabs = page.locator(
+            ".cdk-overlay-container .side-nav-list-item, "
+            ".cdk-overlay-container [role='tab'], "
+            ".mobile-overlay [role='tab']"
+        )
+        tab_count = await tabs.count()
+        if tab_count == 0:
+            return False
+        for label in UPLOAD_TAB_LABELS:
+            for i in range(tab_count):
+                tab = tabs.nth(i)
+                try:
+                    if not await tab.is_visible():
+                        continue
+                    txt = (await tab.inner_text() or "").strip()
+                    if label.lower() in txt.lower():
+                        if (await tab.get_attribute("aria-selected") or "").lower() == "true":
+                            return False
+                        await tab.click(timeout=5000)
+                        return True
+                except Exception:
+                    continue
+        return False
+
+    async def _find_upload_trigger(self, page, *, timeout_s: float = 5.0):
+        """Wait for the upload trigger button inside the open asset picker."""
+        btn = await self._wait_until(
+            lambda: self._locate_upload_button_once(page),
+            timeout_s=min(timeout_s, 1.0),
+            poll_s=0.15,
+        )
+        if btn is not None:
+            return btn
+        if await self._switch_to_uploadable_picker_tab(page):
+            return await self._wait_until(
+                lambda: self._locate_upload_button_once(page),
+                timeout_s=timeout_s,
+                poll_s=0.15,
+            )
+        remaining = max(0.0, timeout_s - 1.0)
+        if remaining <= 0:
+            return None
+        return await self._wait_until(
+            lambda: self._locate_upload_button_once(page),
+            timeout_s=remaining,
+            poll_s=0.15,
+        )
 
     async def _select_and_add_row(self, page, row) -> None:
         cls = await row.get_attribute("class") or ""
@@ -314,6 +526,20 @@ class AgentUI:
             await add_btn.last.click(timeout=5000)
             await asyncio.sleep(1.5)
         await self._close_overlays(page)
+
+    async def _wait_for_asset_rows(self, page, *, timeout_s: float = 5.0) -> bool:
+        """Wait boundedly for asset rows or an explicit empty-state node inside the open picker."""
+        async def _rows_or_empty() -> bool:
+            if await page.locator(".cdk-overlay-container button.asset-item").count() > 0:
+                return True
+            empty_sel = (
+                ".cdk-overlay-container .empty-state, "
+                ".cdk-overlay-container .no-results, "
+                ".cdk-overlay-container .no-assets"
+            )
+            return await self._first_visible(page.locator(empty_sel)) is not None
+
+        return bool(await self._wait_until(_rows_or_empty, timeout_s=timeout_s, poll_s=0.2))
 
     async def attach_media(self, page, pm: dict, media_id: str) -> dict:
         """Attach a project media item to the prompt box and verify its chip."""
@@ -340,6 +566,7 @@ class AgentUI:
             return target
 
         await self._open_asset_picker(page)
+        await self._wait_for_asset_rows(page)
 
         # Strategy 1: direct match by media_id or workflow poster token(s)
         direct_selectors = [
@@ -361,6 +588,7 @@ class AgentUI:
         for idx in range(6):
             if await page.locator(".cdk-overlay-container button.asset-item").count() == 0:
                 await self._open_asset_picker(page)
+                await self._wait_for_asset_rows(page)
             if title:
                 search = page.locator(
                     build_aria_selector(
@@ -392,28 +620,29 @@ class AgentUI:
             for m in (await rpc.list_project_media(self.project_id))["medias"]
         }
         await self._open_asset_picker(page)
-        upload_btn = await _locate_first_by_text(page, UPLOAD_MEDIA_LABELS, exact=True)
-        if upload_btn is None:
-            await self._close_overlays(page)
-            raise GenerationError("Upload media trigger not found in asset picker")
-        async with page.expect_file_chooser(timeout=15_000) as fc:
-            await upload_btn.last.click(timeout=8000)
-        chooser = await fc.value
-        await chooser.set_files(str(p))
+        try:
+            upload_btn = await self._find_upload_trigger(page)
+            if upload_btn is None:
+                raise GenerationError("Upload media trigger not found in asset picker")
+            async with page.expect_file_chooser(timeout=15_000) as fc:
+                await upload_btn.click(timeout=8000)
+            chooser = await fc.value
+            await chooser.set_files(str(p))
 
-        new_id = None
-        for _ in range(20):
-            await asyncio.sleep(2.5)
-            pm = await rpc.list_project_media(self.project_id)
-            for m in pm["medias"]:
-                if m["media_id"] not in before:
-                    new_id = m["media_id"]
-                    break
-            if new_id:
-                await self._close_overlays(page)
-                return await self.attach_media(page, pm, new_id)
-        await self._close_overlays(page)
-        raise GenerationError(f"Uploaded file {p.name} did not appear in project media list")
+            new_id = None
+            for _ in range(20):
+                await asyncio.sleep(2.5)
+                pm = await rpc.list_project_media(self.project_id)
+                for m in pm["medias"]:
+                    if m["media_id"] not in before:
+                        new_id = m["media_id"]
+                        break
+                if new_id:
+                    await self._close_overlays(page)
+                    return await self.attach_media(page, pm, new_id)
+            raise GenerationError(f"Uploaded file {p.name} did not appear in project media list")
+        finally:
+            await self._close_overlays(page)
 
     async def attach_or_upload(self, page, rpc, pm: dict, media_or_path: str) -> dict:
         """Attach either a local file path or an existing project media_id."""
